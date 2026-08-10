@@ -1,6 +1,5 @@
 import { SlashCommandBuilder, EmbedBuilder, ChannelType, MessageFlags } from 'discord.js';
 import config from '../../config.js';
-import { TTSService } from '../../services/tts/ttsService.js';
 
 export default {
     data: new SlashCommandBuilder()
@@ -17,7 +16,7 @@ export default {
                 .setRequired(false)
         ),
 
-    async execute(interaction) {
+    async execute(interaction, client) {
         const password = interaction.options.getString('password');
         if (password !== config.admin.password) {
             return interaction.reply({ content: '❌ รหัสผ่านไม่ถูกต้อง', flags: MessageFlags.Ephemeral });
@@ -50,8 +49,9 @@ export default {
 
         try {
             await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-            const tts = new TTSService();
-            await tts.speak(voiceChannel, text);
+            // ใช้ client.ttsService (instance เดียวกับที่ใช้ทั้งบอท) แทนการสร้างใหม่
+            // ไม่งั้นจะมีคิวแยกกันคนละชุด ทำให้เสียงซ้อนกับประกาศเข้า/ออกห้องหรือโหมดเฝ้ายามได้
+            await client.ttsService.speak(voiceChannel, text);
             return interaction.editReply({ content: '🔊 ประกาศด้วยเสียงในช่องเสียงเรียบร้อยแล้ว' });
         } catch (err) {
             console.error('announce-restart TTS failed', err);
