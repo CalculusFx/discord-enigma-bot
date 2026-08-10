@@ -151,8 +151,24 @@ export class TTSService {
     return name;
   }
 
+  // ถ้าโหมดเฝ้ายามเปิดอยู่ ให้ redirect การพูด/ประกาศทั้งหมดไปที่ห้องที่ล็อกไว้แทน
+  // ไม่ว่าเหตุการณ์ (join/leave) จะเกิดที่ห้องไหนก็ตาม
+  async _applyGuardModeChannel(channel) {
+    if (!channel?.guild) return channel;
+    try {
+      const db = await import('../database.js');
+      const guard = db.getGuardMode(channel.guild.id);
+      if (guard?.enabled && guard.channelId && guard.channelId !== channel.id) {
+        const guardChannel = channel.guild.channels.cache.get(guard.channelId);
+        if (guardChannel) return guardChannel;
+      }
+    } catch {}
+    return channel;
+  }
+
   async announceJoin(channel, username) {
     if (!channel) { console.log('[TTS] announceJoin: no channel'); return; }
+    channel = await this._applyGuardModeChannel(channel);
     const member = channel.guild?.members?.cache?.find(m => this.cleanUsername(m.displayName) === this.cleanUsername(username)) || null;
     const fallback = member?.user?.username || null;
     const cleanName = this.sanitizeDisplayName(username, fallback);
@@ -163,6 +179,7 @@ export class TTSService {
 
   async announceLeave(channel, username) {
     if (!channel) { console.log('[TTS] announceLeave: no channel'); return; }
+    channel = await this._applyGuardModeChannel(channel);
     const member = channel.guild?.members?.cache?.find(m => this.cleanUsername(m.displayName) === this.cleanUsername(username)) || null;
     const fallback = member?.user?.username || null;
     const cleanName = this.sanitizeDisplayName(username, fallback);
@@ -367,7 +384,14 @@ export class TTSService {
   _scheduleDisconnect(channelId, guildId, client) {
     if (this._disconnectTimers) clearTimeout(this._disconnectTimers.get(channelId));
     if (!this._disconnectTimers) this._disconnectTimers = new Map();
-    const timer = setTimeout(() => {
+    const timer = setTimeout(async () => {
+      // โหมดเฝ้ายาม: ห้ามตัดการเชื่อมต่อออกจากห้องที่ล็อกไว้ ไม่ว่าจะไม่มีใครพูด/เล่นเพลงนานแค่ไหนก็ตาม
+      try {
+        const db = await import('../database.js');
+        const guard = db.getGuardMode(guildId);
+        if (guard?.enabled && guard.channelId === channelId) return;
+      } catch {}
+
       const hasMusic = client?.player?.nodes?.cache?.get(guildId)?.isPlaying();
       if (hasMusic) return;
       const conn = this.connections.get(channelId);

@@ -5,6 +5,7 @@ import config from '../../config.js';
 import { getYtAudioStream } from '../../utils/ytDlpAudio.js';
 import { joinVoiceChannel, createAudioResource, StreamType, createAudioPlayer, AudioPlayerStatus, entersState, VoiceConnectionStatus } from 'discord-voip';
 import { spawn } from 'child_process';
+import { getGuardMode } from '../../services/database.js';
 
 function getYtdlpPath() {
     return process.env.YOUTUBE_DL_DIR ? `${process.env.YOUTUBE_DL_DIR}/yt-dlp` : 'yt-dlp';
@@ -67,13 +68,24 @@ export default {
 
     async execute(interaction, client) {
         const member = interaction.member;
-        const channel = member.voice.channel;
+        let channel = member.voice.channel;
 
         if (!channel) {
             return interaction.reply({
                 content: '❌ คุณต้องอยู่ในช่องเสียงก่อน!',
                 flags: MessageFlags.Ephemeral,
             });
+        }
+
+        // โหมดเฝ้ายาม: บังคับให้เพลงเล่นเฉพาะห้องที่ล็อกไว้เท่านั้น ไม่ว่าผู้เรียกคำสั่งจะอยู่ห้องไหน
+        const guard = getGuardMode(interaction.guild.id);
+        let guardRedirected = false;
+        if (guard?.enabled && guard.channelId && guard.channelId !== channel.id) {
+            const guardChannel = interaction.guild.channels.cache.get(guard.channelId);
+            if (guardChannel) {
+                channel = guardChannel;
+                guardRedirected = true;
+            }
         }
 
         const permissions = channel.permissionsFor(interaction.client.user);
@@ -86,6 +98,10 @@ export default {
 
         await interaction.deferReply();
 
+        if (guardRedirected) {
+            await interaction.followUp({ content: `🛡️ โหมดเฝ้ายามทำงานอยู่ เพลงจะเล่นที่ห้อง <#${channel.id}> เท่านั้น` }).catch(() => {});
+        }
+
         const query = interaction.options.getString('query');
         const player = useMainPlayer();
 
@@ -96,9 +112,10 @@ export default {
                 requestedBy: interaction.user,
             },
             volume: config.defaultVolume,
-            leaveOnEmpty: config.music.leaveOnEmpty,
+            // โหมดเฝ้ายาม: ห้ามให้บอทออกจากห้องแม้เพลงจบหรือห้องว่าง
+            leaveOnEmpty: guard?.enabled ? false : config.music.leaveOnEmpty,
             leaveOnEmptyCooldown: config.music.leaveOnEmptyCooldown,
-            leaveOnEnd: config.music.leaveOnEnd,
+            leaveOnEnd: guard?.enabled ? false : config.music.leaveOnEnd,
             leaveOnEndCooldown: config.music.leaveOnEndCooldown,
             bufferingTimeout: 60000,
             selfDeaf: true,

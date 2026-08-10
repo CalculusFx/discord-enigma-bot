@@ -2,6 +2,7 @@ import { MessageFlags } from 'discord.js';
 import { Events } from 'discord.js';
 import { pending, removeRequest } from '../services/roleApprovalService.js';
 import { report } from '../utils/errorReporter.js';
+import { handleRestartDecision } from '../utils/autoRestart.js';
 
 const CEO_ROLES = ['⁺₊✧ CEO ✧⁺₊', 'admin'];
 const APPROVER_ROLES = ['⁺₊✧ CEO ✧⁺₊', 'admin ⁺₊✧', '✩‧₊˚ แม่บ้าน ✩‧₊˚'];
@@ -128,6 +129,12 @@ export default {
                             await requester.send(`❌ คำขอยศ **${req.roleName}** ถูกปฏิเสธโดย admin`).catch(() => null);
                         }
                     }
+                    return;
+                }
+
+                // ── Restart approval buttons (โหมดเฝ้ายาม) ─────────────────
+                if (idRaw.startsWith('restart_approve:') || idRaw.startsWith('restart_reject:')) {
+                    await handleRestartDecision(interaction);
                     return;
                 }
 

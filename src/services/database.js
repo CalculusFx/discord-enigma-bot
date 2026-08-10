@@ -220,6 +220,25 @@ export function updateGuildSettings(guildId, settings) {
     saveDatabase(db);
 }
 
+// โหมดเฝ้ายาม: ล็อกบอทไว้ห้องเสียงเดียว ต่อ guild
+export function getGuardMode(guildId) {
+    if (!guildId) return { enabled: false, channelId: null };
+    const s = db.guildSettings[guildId]?.guardMode;
+    return s || { enabled: false, channelId: null, enabledBy: null, enabledAt: null };
+}
+
+export function setGuardMode(guildId, guardMode) {
+    if (!guildId) return null;
+    db.guildSettings[guildId] = db.guildSettings[guildId] || {};
+    db.guildSettings[guildId].guardMode = guardMode;
+    saveDatabase(db);
+    return db.guildSettings[guildId].guardMode;
+}
+
+export function isAnyGuardModeActive() {
+    return Object.values(db.guildSettings || {}).some(s => s?.guardMode?.enabled);
+}
+
 export function getGuildModerationProvider(guildId) {
     return db.guildSettings[guildId]?.moderationProvider || null;
 }
