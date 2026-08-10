@@ -26,11 +26,6 @@ if (!existsSync(tempDir)) {
 
 export class TTSService {
   constructor() {
-    console.log("===== DEBUG OPENAI KEY CHECK =====");
-    console.log("ENV OPENAI_API_KEY:", process.env.OPENAI_API_KEY);
-    console.log("CONFIG OPENAI:", config.openai.apiKey);
-    console.log("==================================");
-
     // initialize runtime state
     this.connections = new Map();
     this.queues = new Map();
