@@ -154,6 +154,11 @@ export default {
                         guildId: channel.guild.id,
                         adapterCreator: channel.guild.voiceAdapterCreator,
                     });
+                    // ป้องกัน uncaughtException: ws handshake ล้มเหลว (เช่น Cloudflare 522)
+                    // จะ emit 'error' บน connection — ถ้าไม่มี listener จะทำให้ process throw
+                    connection.on('error', (err) => {
+                        console.error('[Music Fallback Debug]: voice connection error:', err?.message || err);
+                    });
 
                     // รอ connection พร้อม
                     await entersState(connection, VoiceConnectionStatus.Ready, 30_000);

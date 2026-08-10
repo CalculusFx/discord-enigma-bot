@@ -333,6 +333,11 @@ export class TTSService {
             selfDeaf: true,
             selfMute: false,
           });
+          // ป้องกัน uncaughtException: ws handshake ล้มเหลว (เช่น Cloudflare 522)
+          // จะ emit 'error' บน connection — ถ้าไม่มี listener จะทำให้ process throw
+          connection.on('error', (err) => {
+            console.error('[TTS] voice connection error:', err?.message || err);
+          });
           this.connections.set(channelId, connection);
         } catch (err) {
           lastErr = err;

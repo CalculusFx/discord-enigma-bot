@@ -69,7 +69,7 @@ export default {
                 // fetch recent logs (limit 100 to give enough history) then filter by decay window
                 const userLogs = getModerationLogsByUser(message.author.id, 100);
                 const recentViolations = userLogs
-                    .filter(log => log.violationType === result.type && log.actionTaken === 'deleted')
+                    .filter(log => log.violationType === result.type)
                     .filter(log => {
                         const ts = new Date(log.timestamp).getTime();
                         return ts >= cutoff;

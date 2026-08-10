@@ -201,15 +201,51 @@ player.events.on('disconnect', (queue) => {
     console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
 });
 
+// เมื่อเจอ error ระดับร้ายแรง (uncaught) ให้แจ้งเตือนทั้งข้อความและเสียง
+// แล้วรีสตาร์ทตัวโปรเซสทั้งหมด — Railway (restartPolicyType: ON_FAILURE ใน railway.json)
+// จะเป็นคนสั่งรันโปรเซสใหม่ให้อัตโนมัติหลัง exit(1)
+let isRestarting = false;
+const RESTART_ANNOUNCE_TEXT = 'ตรวจพบการทำงานผิดปกติของระบบ กำลังรีสตาร์ทเพื่อแก้ไข กรุณารอสักครู่';
+const RESTART_NOTIFY_TIMEOUT_MS = 15000;
+
+async function announceAndRestart(source, err) {
+    if (isRestarting) return;
+    isRestarting = true;
+
+    console.error(`[FATAL] ${source}:`, err);
+
+    const notify = async () => {
+        await report('error', source, err, { 'การดำเนินการ': '🔄 กำลังรีสตาร์ทระบบทั้งหมด' }).catch(() => {});
+
+        try {
+            const voiceChannels = client.guilds.cache
+                .map(g => g.members.me?.voice?.channel)
+                .filter(Boolean);
+            await Promise.allSettled(
+                voiceChannels.map(ch => client.ttsService._playTTSOnce(ch, RESTART_ANNOUNCE_TEXT))
+            );
+        } catch (ttsErr) {
+            console.error('[AutoRestart] TTS announce failed:', ttsErr?.message || ttsErr);
+        }
+    };
+
+    // กันไม่ให้ค้างรอ notify นานเกินไปจนไม่ยอม restart สักที
+    await Promise.race([
+        notify(),
+        new Promise(resolve => setTimeout(resolve, RESTART_NOTIFY_TIMEOUT_MS)),
+    ]);
+
+    console.error(`[AutoRestart] Restarting process due to: ${source}`);
+    process.exit(1);
+}
+
 process.on('uncaughtException', err => {
-    console.error('uncaughtException:', err);
-    report('error', 'UncaughtException', err);
+    announceAndRestart('UncaughtException', err);
 });
 
 process.on('unhandledRejection', reason => {
     const err = reason instanceof Error ? reason : new Error(String(reason));
-    console.error('unhandledRejection:', err);
-    report('error', 'UnhandledRejection', err);
+    announceAndRestart('UnhandledRejection', err);
 });
 
 // Initialize and start
