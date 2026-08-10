@@ -37,8 +37,10 @@ async function doRestart(source, err) {
             const voiceChannels = _client.guilds.cache
                 .map(g => g.members.me?.voice?.channel)
                 .filter(Boolean);
+            // speakAndWait() เข้าคิวเหมือน speak() ปกติ (กันเสียงซ้อนกับประกาศอื่นในห้องเดียวกัน)
+            // แต่ resolve ก็ต่อเมื่อเล่นจบจริง เพื่อให้แน่ใจว่าประกาศเล่นจบก่อน process.exit()
             await Promise.allSettled(
-                voiceChannels.map(ch => _client.ttsService._playTTSOnce(ch, RESTART_ANNOUNCE_TEXT))
+                voiceChannels.map(ch => _client.ttsService.speakAndWait(ch, RESTART_ANNOUNCE_TEXT))
             );
         } catch (ttsErr) {
             console.error('[AutoRestart] TTS announce failed:', ttsErr?.message || ttsErr);

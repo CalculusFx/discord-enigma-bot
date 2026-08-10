@@ -222,7 +222,8 @@ async function rejoinGuardChannels() {
             if (!guard?.enabled || !guard.channelId) continue;
             const channel = guild.channels.cache.get(guard.channelId);
             if (!channel) continue;
-            await client.ttsService._playTTSOnce(channel, 'ระบบกลับมาออนไลน์แล้ว โหมดเฝ้ายามยังทำงานอยู่');
+            // ใช้ speak() (ผ่านคิว) เพื่อไม่ให้เสียงซ้อนกับประกาศอื่นที่อาจเข้าคิวมาพร้อมกัน
+            await client.ttsService.speak(channel, 'ระบบกลับมาออนไลน์แล้ว โหมดเฝ้ายามยังทำงานอยู่');
             console.log(`[GuardMode] Rejoined guard channel in ${guild.name}`);
         } catch (err) {
             console.error(`[GuardMode] Failed to rejoin guard channel for guild ${guild.id}:`, err?.message || err);

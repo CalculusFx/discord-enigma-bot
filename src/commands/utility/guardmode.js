@@ -62,7 +62,7 @@ export default {
 
             await interaction.reply({ content: `🛡️ เปิดโหมดเฝ้ายามแล้ว ที่ห้อง ${channel}` });
 
-            client.ttsService?._playTTSOnce(channel, ENABLE_TEXT).catch(err => {
+            client.ttsService?.speak(channel, ENABLE_TEXT).catch(err => {
                 console.error('[GuardMode] TTS announce failed:', err?.message || err);
             });
             report('info', 'GuardMode', `เปิดโหมดเฝ้ายามที่ห้อง "${channel.name}" (${interaction.guild.name}) โดย ${interaction.user.tag}`);
@@ -81,7 +81,7 @@ export default {
             if (current?.channelId) {
                 const prevChannel = interaction.guild.channels.cache.get(current.channelId);
                 if (prevChannel) {
-                    client.ttsService?._playTTSOnce(prevChannel, DISABLE_TEXT).catch(err => {
+                    client.ttsService?.speak(prevChannel, DISABLE_TEXT).catch(err => {
                         console.error('[GuardMode] TTS announce failed:', err?.message || err);
                     });
                 }

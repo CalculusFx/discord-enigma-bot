@@ -219,6 +219,25 @@ export class TTSService {
     this._startProcessor();
   }
 
+  // เหมือน speak() แต่ resolve ก็ต่อเมื่อพูดจบจริงๆ — ใช้ตอนที่ต้องรอให้เสียงเล่นเสร็จก่อน
+  // ทำอย่างอื่นต่อ (เช่น restart) โดยยังคงเข้าคิวร่วมกับประกาศอื่นๆ ในห้องเดียวกัน
+  // เพื่อไม่ให้เสียงซ้อนทับกัน (ห้ามเรียก _playTTSOnce ตรงๆ นอกคิว)
+  speakAndWait(channel, text) {
+    return new Promise((resolve) => {
+      if (!channel || !channel.guild) { resolve(); return; }
+      const channelId = channel.id;
+
+      if (!this.queues.has(channelId)) this.queues.set(channelId, []);
+      this.channelRefs.set(channelId, channel);
+
+      const q = this.queues.get(channelId);
+      if (q.length >= 2) { console.log('[TTS] queue full, dropping:', text); resolve(); return; }
+      q.push({ type: 'tts', text: String(text || ''), onDone: resolve, onError: () => resolve() });
+
+      this._startProcessor();
+    });
+  }
+
   // แยก processor logic ออกมาเพื่อให้ทั้ง speak() และ _enqueueAnnounce() ใช้ร่วมกันได้
   _startProcessor() {
     if (this.isProcessingQueues) return;
@@ -242,10 +261,12 @@ export class TTSService {
               } else {
                 await this._playTTSOnce(ch, item?.text ?? item);
               }
+              item?.onDone?.();
             } catch (err) {
               if (err?.message !== 'TTS_SKIP') {
                 console.error('[TTS] Error playing item:', err?.message || err);
               }
+              item?.onError?.(err);
             }
           }
         }

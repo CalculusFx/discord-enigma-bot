@@ -67,7 +67,9 @@ async function handleGuardModeWatchdog(oldState, newState, client) {
     }
 
     try {
-        await client.ttsService._playTTSOnce(guardChannel, GUARD_REVERT_NOTICE);
+        // ใช้ speak() (ผ่านคิว) ไม่ใช่เรียก _playTTSOnce ตรงๆ เพื่อไม่ให้เสียงซ้อนกับ
+        // ประกาศเข้า/ออกห้องอื่นที่กำลังเล่นอยู่ในคิวเดียวกัน
+        await client.ttsService.speak(guardChannel, GUARD_REVERT_NOTICE);
     } catch (err) {
         console.error('[GuardMode] กลับเข้าห้องเฝ้ายามไม่สำเร็จ:', err?.message || err);
     }
