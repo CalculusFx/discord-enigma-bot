@@ -36,8 +36,9 @@ function getFirstPlaylistTrackUrl(playlistUrl) {
             if (url?.startsWith('http')) resolve(url);
             else reject(new Error('ไม่พบ URL เพลงแรก'));
         });
-        proc.on('error', reject);
-        setTimeout(() => { proc.kill(); reject(new Error('yt-dlp timeout')); }, 12000);
+        const timer = setTimeout(() => { proc.kill(); reject(new Error('yt-dlp timeout')); }, 12000);
+        proc.on('close', () => clearTimeout(timer));
+        proc.on('error', (err) => { clearTimeout(timer); reject(err); });
     });
 }
 
@@ -181,15 +182,9 @@ export default {
                     await entersState(connection, VoiceConnectionStatus.Ready, 30_000);
 
                     // สร้าง audio resource จาก yt-dlp stream
-                    // Fallback: ทดสอบเล่นไฟล์ local ก่อน (test.mp3)
-                    const fs = await import('fs');
-                    const path = './test.mp3';
+                    // (ลบโค้ดทดสอบที่เล่น ./test.mp3 แทนเพลงจริงถ้ามีไฟล์นี้อยู่ออกแล้ว)
                     let resource;
-                    if (fs.existsSync(path)) {
-                        console.log('[Music Fallback Debug]: Playing local file test.mp3');
-                        resource = createAudioResource(fs.createReadStream(path), { inputType: StreamType.Arbitrary });
-                    } else {
-                        // ถ้าไม่มีไฟล์ local ให้ใช้ yt-dlp/ffmpeg stream
+                    {
                         const audioStream = getYtAudioStream(query);
                         console.log('[Music Fallback Debug]: audioStream typeof:', typeof audioStream);
                         if (!audioStream || typeof audioStream.read !== 'function') {
@@ -225,7 +220,7 @@ export default {
 
                     // destroy connection เมื่อเล่นจบ
                     audioPlayer.on(AudioPlayerStatus.Idle, () => {
-                        connection.destroy();
+                        try { connection.destroy(); } catch {}
                     });
                 } catch (err) {
                     return interaction.followUp({
@@ -276,12 +271,8 @@ export default {
             console.error('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
             
             return interaction.followUp({
-                content: `❌ เกิดข้อผิดพลาด: ${error.message}\n\`\`\`${error.stack?.split('\n').slice(0, 3).join('\n')}\`\`\``,
-            }).catch(() => {
-                interaction.followUp({
-                    content: `❌ เกิดข้อผิดพลาด: ${error.message}`,
-                });
-            });
+                content: `❌ เกิดข้อผิดพลาด: ${String(error?.message || error).slice(0, 1800)}`,
+            }).catch(() => {});
         }
     },
 };

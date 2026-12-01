@@ -6,17 +6,33 @@ import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from 'disc
 // provider adapters
 import * as heuristicProvider from './providers/heuristicProvider.js';
 import * as openaiProvider from './providers/openaiProvider.js';
+import { checkBannedWords } from './wordFilter.js';
 
 const hf = new HfInference(config.huggingface.apiKey || undefined); // เพิ่ม apiKey ใน config.js/.env
+
+// escape อักขระพิเศษของ regex (เดิมเขียน character class ผิด ทำให้ไม่ escape อะไรเลย —
+// pattern ที่มี . * ( ฯลฯ จะกลายเป็น regex ที่จับข้อความทั่วไปผิดๆ หรือ compile ไม่ผ่าน)
+const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// snapshot ของ pattern/domain พื้นฐานจาก config ตอนเริ่มต้น — ใช้ตอน reload
+// (เดิม reloadLearnedData อ่านจาก config.moderation.blockedPatterns ซึ่งไม่มีอยู่จริง
+//  ทำให้หลังสั่ง /patterns ใดๆ pattern พื้นฐานทั้งหมดหายไปจนกว่าจะรีสตาร์ท)
+const BASE_PATTERNS = Object.fromEntries(
+    Object.entries(config.moderation?.blockedPatterns || config.blockedPatterns || {})
+        .map(([k, arr]) => [k, (arr || []).map(item => (item instanceof RegExp ? item : new RegExp(String(item), 'i')))])
+);
+const BASE_DOMAINS = [...(config.moderation?.blockedDomains || config.blockedDomains || [])];
+const HF_TIMEOUT_MS = 8000;
 
 export class ModerationService {
     constructor() {
     // ไม่ใช้ OpenAI แล้ว
     // Support legacy placement: allow blockedPatterns to live under config.moderation
     // or at top-level `config.blockedPatterns` (backwards compatibility).
-    this.blockedPatterns = (config.moderation && config.moderation.blockedPatterns) ? config.moderation.blockedPatterns : (config.blockedPatterns || {});
+    // copy จาก base เพื่อไม่ให้การเรียนรู้ไปแก้ array ใน config โดยตรง
+    this.blockedPatterns = Object.fromEntries(Object.entries(BASE_PATTERNS).map(([k, arr]) => [k, [...arr]]));
         // Normalize blockedDomains: accept array, comma-separated string, or missing values
-        const rawDomains = config && config.moderation && config.moderation.blockedDomains;
+        const rawDomains = (config.moderation && config.moderation.blockedDomains) || config.blockedDomains;
         if (Array.isArray(rawDomains)) {
             this.blockedDomains = [...rawDomains];
         } else if (typeof rawDomains === 'string') {
@@ -62,7 +78,7 @@ export class ModerationService {
             .addFields(
                 { name: 'Pattern', value: `\`${pattern}\``, inline: false },
                 { name: 'Type', value: String(type || 'unknown'), inline: true },
-                { name: 'Guild', value: meta.guildId ? `<@&${meta.guildId}>` : 'Global', inline: true },
+                { name: 'Guild', value: meta.guildId ? String(meta.guildId) : 'Global', inline: true },
             )
             .setTimestamp();
 
@@ -126,7 +142,6 @@ export class ModerationService {
     // Compile a learned literal pattern into a flexible regex that tolerates
     // repeated characters and elongated runs. E.g. "สัส" -> /ส{1,}ั{1,}ส{1,}/i
     compileFlexiblePattern(pat) {
-        const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\\]\\]/g, '\\$&');
         const chars = Array.from(String(pat));
         // Allow configurable max repeats per character to avoid matching arbitrarily long elongations.
         // Default to 3 (e.g., allow 'สัสสส' but not infinite runs).
@@ -176,8 +191,6 @@ export class ModerationService {
             const minConf = (config.moderation && config.moderation.learnedMinConfidence) ? Number(config.moderation.learnedMinConfidence) : 0.6;
             const patterns = getLearnedPatterns(null, minConf);
             console.log(`📚 กำลังโหลด ${patterns.length} patterns ที่เรียนรู้แล้ว (minConf=${minConf})...`);
-            // Helper: escape regex special chars
-            const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
             // Convert a learned literal pattern into a flexible regex that tolerates
             // repeated characters and elongated runs. E.g. "สัส" -> /ส+ั+ส+/i (approx)
@@ -221,17 +234,34 @@ export class ModerationService {
     // Clear learned entries and reload from DB + config
     reloadLearnedData() {
         // Reset blockedPatterns to config base (non-learned)
-        this.blockedPatterns = {};
-        for (const [k, arr] of Object.entries(config.moderation.blockedPatterns || {})) {
-            this.blockedPatterns[k] = (arr || []).map(item => (item instanceof RegExp ? item : new RegExp(String(item), 'i')));
-        }
-        this.blockedDomains = [...(config.moderation.blockedDomains || [])];
+        this.blockedPatterns = Object.fromEntries(Object.entries(BASE_PATTERNS).map(([k, arr]) => [k, [...arr]]));
+        this.blockedDomains = [...BASE_DOMAINS];
         // Reload from DB
         this.loadLearnedData();
         console.log('[ModerationService] reloaded learned patterns from DB');
     }
 
+    _learnedMinConfidence() {
+        const v = Number(config.moderation?.learnedMinConfidence);
+        return Number.isFinite(v) && v > 0 ? v : 0.6;
+    }
+
+    // เพิ่ม regex ของ pattern ที่เรียนรู้เข้า in-memory เฉพาะเมื่อ confidence ถึงเกณฑ์บังคับใช้แล้วเท่านั้น
+    // (เดิมเพิ่มทันทีที่เรียนรู้ที่ confidence 0.4–0.6 ทำให้คำทั่วไปในข้อความที่ละเมิด เช่น "ทุกสัปดาห์", "ทำง่าย"
+    //  ถูกบล็อกทันทีจนกว่าจะรีสตาร์ท — false positive)
+    _activateIfConfident(pattern, type) {
+        try {
+            const stored = getLearnedPatterns(type, 0).find(p => p.pattern === pattern);
+            if (!stored || Number(stored.confidence || 0) < this._learnedMinConfidence()) return;
+            const flex = this.compileFlexiblePattern(pattern);
+            if (this.blockedPatterns[type] && !this.blockedPatterns[type].some(r => r.source === flex.source)) {
+                this.blockedPatterns[type].push(flex);
+            }
+        } catch {}
+    }
+
     async learn(content, type, meta = {}) {
+        if (typeof content !== 'string' || !content) return;
         const lowerContent = content.toLowerCase();
         // Helper: avoid learning long sentences or multi-word spammy phrases unintentionally
         const shouldAutoLearn = (s) => {
@@ -278,12 +308,7 @@ export class ModerationService {
             try { addAdminLog({ action: 'auto_learn_pattern', performedBy: meta?.source || null, details: { pattern: cleanWord, type, guildId: meta?.guildId || null } }); } catch {}
             try { this.notifyAdmins(cleanWord, type, meta); } catch {}
             // also add to in-memory patterns immediately
-            try {
-                const flex = this.compileFlexiblePattern(cleanWord);
-                if (this.blockedPatterns[type] && !this.blockedPatterns[type].some(r => r.source === flex.source)) {
-                    this.blockedPatterns[type].push(flex);
-                }
-            } catch {}
+            this._activateIfConfident(cleanWord, type);
             console.log(`📚 [Learning] เรียนรู้คำเดี่ยว: "${cleanWord}" (${type})`);
         }
         
@@ -295,17 +320,11 @@ export class ModerationService {
             
             if (cleanBigram.length >= 5 && !this.isCommonPhrase(cleanBigram)) {
                 // only learn short bigrams (<=2 words and not overly long)
-                if (shouldAutoLearn(cleanBigram)) {
-                    addLearnedPattern(cleanBigram, type, 0.5);
-                }
+                if (!shouldAutoLearn(cleanBigram)) continue;
+                addLearnedPattern(cleanBigram, type, 0.5);
                 try { addAdminLog({ action: 'auto_learn_pattern', performedBy: meta?.source || null, details: { pattern: cleanBigram, type, guildId: meta?.guildId || null } }); } catch {}
                 try { this.notifyAdmins(cleanBigram, type, meta); } catch {}
-                try {
-                    const flex = this.compileFlexiblePattern(cleanBigram);
-                    if (this.blockedPatterns[type] && !this.blockedPatterns[type].some(r => r.source === flex.source)) {
-                        this.blockedPatterns[type].push(flex);
-                    }
-                } catch {}
+                this._activateIfConfident(cleanBigram, type);
                 console.log(`📚 [Learning] เรียนรู้วลี: "${cleanBigram}" (${type})`);
             }
         }
@@ -317,17 +336,11 @@ export class ModerationService {
             for (const match of matches) {
                 if (match.length >= 4) {
                     // alphanumeric matches can be learned if reasonably short
-                    if (shouldAutoLearn(match)) {
-                        addLearnedPattern(match, type, 0.6);
-                    }
+                    if (!shouldAutoLearn(match)) continue;
+                    addLearnedPattern(match, type, 0.6);
                     try { addAdminLog({ action: 'auto_learn_pattern', performedBy: meta?.source || null, details: { pattern: match, type, guildId: meta?.guildId || null } }); } catch {}
                     try { this.notifyAdmins(match, type, meta); } catch {}
-                        try {
-                            const flex = this.compileFlexiblePattern(match);
-                            if (this.blockedPatterns[type] && !this.blockedPatterns[type].some(r => r.source === flex.source)) {
-                                this.blockedPatterns[type].push(flex);
-                            }
-                        } catch {}
+                        this._activateIfConfident(match, type);
                     console.log(`📚 [Learning] เรียนรู้รูปแบบผสม: "${match}" (${type})`);
                 }
             }
@@ -342,18 +355,13 @@ export class ModerationService {
                     lowerContent.indexOf(match) + match.length + 3
                 ).trim();
                 if (baseWord.length >= 4) {
-                    const cleaned = baseWord.replace(/[^\u0000-\u0E7Fa-z]/g, '');
-                    if (shouldAutoLearn(cleaned)) {
-                        addLearnedPattern(cleaned, type, 0.6);
-                    }
+                    // เก็บเฉพาะตัวอักษรไทย/อังกฤษ/ตัวเลข (เดิมเก็บ ASCII ทุกตัว รวมถึง . * ( ซึ่งทำให้ regex เพี้ยน)
+                    const cleaned = baseWord.replace(/[^\u0E00-\u0E7Fa-z0-9\s]/g, '').trim();
+                    if (!shouldAutoLearn(cleaned)) continue;
+                    addLearnedPattern(cleaned, type, 0.6);
                     try { addAdminLog({ action: 'auto_learn_pattern', performedBy: meta?.source || null, details: { pattern: cleaned, type, guildId: meta?.guildId || null } }); } catch {}
                     try { this.notifyAdmins(cleaned, type, meta); } catch {}
-                    try {
-                        const flex = this.compileFlexiblePattern(cleaned);
-                        if (this.blockedPatterns[type] && !this.blockedPatterns[type].some(r => r.source === flex.source)) {
-                            this.blockedPatterns[type].push(flex);
-                        }
-                    } catch {}
+                    this._activateIfConfident(cleaned, type);
                     console.log(`📚 [Learning] เรียนรู้คำซ้ำ: "${cleaned}" (${type})`);
                 }
             }
@@ -494,6 +502,7 @@ export class ModerationService {
             illegal: 'เนื้อหาเกี่ยวกับสิ่งผิดกฎหมายไม่อนุญาต',
             scam: 'ข้อความดูเหมือนจะเป็นการหลอกลวง',
             adult: 'เนื้อหาสำหรับผู้ใหญ่ไม่อนุญาต',
+            hate: 'เนื้อหาเหยียดเพศ/เชื้อชาติ/สีผิวไม่อนุญาต',
             blocked_domain: 'ลิงก์ไปยังเว็บไซต์ที่ไม่อนุญาต',
         };
         return reasons[type] || 'เนื้อหาไม่เหมาะสม';
@@ -508,6 +517,20 @@ export class ModerationService {
             // ป้องกัน content ไม่ใช่ string
             if (typeof content !== 'string') {
                 content = String(content ?? '');
+            }
+
+            // ตัดคำที่อยู่ใน whitelist ออกก่อน แล้วตรวจส่วนที่เหลือ
+            // (ให้ผู้ดูแลยกเว้นคำที่ถูกจับผิดได้ โดยไม่เปิดช่องให้แนบคำ whitelist แล้วพิมพ์คำหยาบผ่าน)
+            try {
+                content = await heuristicProvider.stripWhitelist(content, guildId);
+            } catch {}
+
+            // คำต้องห้าม (ในตัว + ที่เพิ่มผ่าน /banword) แบบทนต่อการพิมพ์เลี่ยง เช่น เฬว, เ ล ว, n1gga
+            try {
+                const banned = checkBannedWords(content);
+                if (banned) return banned;
+            } catch (err) {
+                console.error('[ModerationService] word filter error:', err?.message || err);
             }
 
             // ตรวจสอบ pattern ที่ block
@@ -561,7 +584,8 @@ export class ModerationService {
                                 const hfRes = await fetch('https://router.huggingface.co/api/models/wisesight/bert-base-thai-toxic', {
                                     method: 'POST',
                                     headers: { 'Authorization': `Bearer ${hfKey}`, 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ inputs: content })
+                                    body: JSON.stringify({ inputs: content }),
+                                    signal: AbortSignal.timeout(HF_TIMEOUT_MS),
                                 });
                                 if (hfRes.ok) {
                                     const hfJson = await hfRes.json();
@@ -615,7 +639,8 @@ export class ModerationService {
                                     'Authorization': `Bearer ${apiKey}`,
                                     'Content-Type': 'application/json'
                                 },
-                                body: JSON.stringify({ inputs: content })
+                                body: JSON.stringify({ inputs: content }),
+                                signal: AbortSignal.timeout(HF_TIMEOUT_MS),
                             });
                             if (!res.ok) {
                                 const text = await res.text();
@@ -664,7 +689,7 @@ export class ModerationService {
                 if (filename) {
                     // reuse heuristic provider for filename text
                     try {
-                        const res = heuristicProvider.check(filename, config);
+                        const res = await heuristicProvider.check(filename, config);
                         if (res && res.isViolation) return { ...res, reason: `Attachment: ${res.reason}` };
                     } catch (err) {
                         console.error('Attachment heuristic error:', err);

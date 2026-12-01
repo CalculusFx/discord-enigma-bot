@@ -1,26 +1,72 @@
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
+import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync, copyFileSync, unlinkSync } from 'fs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
-const dataDir = join(__dirname, '../../data');
+// ที่เก็บข้อมูล: ตั้ง DATA_DIR ให้ชี้ไปที่ Railway Volume (เช่น /data) เพื่อให้ข้อมูลไม่หายตอนรีสตาร์ท/deploy
+// (ถ้าไม่ตั้ง จะใช้โฟลเดอร์ data/ ในโปรเจกต์ ซึ่งบน Railway จะถูกรีเซ็ตทุกครั้งที่ container เริ่มใหม่ —
+//  ทำให้ประวัติการละเมิดหาย และตัวนับ "ครั้งที่" กลับไปเป็น 1 เสมอ)
+const bundledDataDir = join(__dirname, '../../data');
+export const DATA_DIR = process.env.DATA_DIR || bundledDataDir;
+export const IS_PERSISTENT_DATA_DIR = Boolean(process.env.DATA_DIR);
+const dataDir = DATA_DIR;
 if (!existsSync(dataDir)) {
     mkdirSync(dataDir, { recursive: true });
 }
 
+// ครั้งแรกที่ใช้ volume ใหม่ (ยังว่าง) ให้คัดลอกข้อมูลเดิมจาก data/ ในโปรเจกต์ไปตั้งต้น
+if (dataDir !== bundledDataDir) {
+    for (const f of ['database.json', 'role-approvals.json', 'chat-state.json']) {
+        const src = join(bundledDataDir, f);
+        const dst = join(dataDir, f);
+        if (!existsSync(dst) && existsSync(src)) {
+            try { copyFileSync(src, dst); console.log(`[DB] Seeded ${f} into ${dataDir}`); } catch {}
+        }
+    }
+}
+
 const dbPath = join(dataDir, 'database.json');
 
-// Initialize database structure
+function createDefaultDatabase() {
+    return {
+        learnedPatterns: [],
+        moderationLogs: [],
+        adminLogs: [],
+        blockedDomains: [],
+        globalSettings: {},
+        guildSettings: {},
+        moderationWhitelist: [],
+        customBannedWords: []
+    };
+}
+
+// เติม key ที่ขาดหายไป (เช่นไฟล์ database.json รุ่นเก่าที่ไม่มี adminLogs/globalSettings)
+// ไม่งั้นฟังก์ชันอย่าง addAdminLog() จะ throw "Cannot read properties of undefined"
+function withDefaults(data) {
+    const defaults = createDefaultDatabase();
+    const out = (data && typeof data === 'object' && !Array.isArray(data)) ? data : {};
+    for (const [key, value] of Object.entries(defaults)) {
+        const isArr = Array.isArray(value);
+        if (isArr ? !Array.isArray(out[key]) : (typeof out[key] !== 'object' || out[key] === null || Array.isArray(out[key]))) {
+            out[key] = value;
+        }
+    }
+    return out;
+}
+
 function loadDatabase() {
     if (existsSync(dbPath)) {
         try {
             const data = JSON.parse(readFileSync(dbPath, 'utf8'));
             console.log('[DB] ✅ Loaded existing database from:', dbPath);
-            return data;
-        } catch {
-            console.log('[DB] ⚠️ Failed to parse database, using default');
+            return withDefaults(data);
+        } catch (err) {
+            // ห้ามเขียนทับไฟล์ที่เสียทันที — สำรองไว้ก่อน ไม่งั้นข้อมูลทั้งหมดจะหายถาวร
+            const backup = `${dbPath}.corrupt-${Date.now()}`;
+            try { copyFileSync(dbPath, backup); } catch {}
+            console.error(`[DB] ⚠️ Failed to parse database (${err?.message || err}); backed up to ${backup} and starting fresh`);
             return createDefaultDatabase();
         }
     }
@@ -28,20 +74,25 @@ function loadDatabase() {
     return createDefaultDatabase();
 }
 
-function createDefaultDatabase() {
-    return {
-        learnedPatterns: [],
-    moderationLogs: [],
-    adminLogs: [],
-        blockedDomains: [],
-    globalSettings: {},
-    guildSettings: {},
-    moderationWhitelist: []
-    };
+// เขียนแบบ atomic (เขียนไฟล์ชั่วคราวแล้ว rename) เพื่อไม่ให้ไฟล์เสียถ้า process ถูก kill กลางคันระหว่างเขียน
+function saveDatabase(db) {
+    const tmp = `${dbPath}.tmp`;
+    try {
+        writeFileSync(tmp, JSON.stringify(db, null, 2));
+        renameSync(tmp, dbPath);
+    } catch (err) {
+        console.error('[DB] ❌ Failed to save database:', err?.message || err);
+    }
 }
 
-function saveDatabase(db) {
-    writeFileSync(dbPath, JSON.stringify(db, null, 2));
+// id ถัดไป = id สูงสุด + 1 (ใช้ length + 1 ไม่ได้ เพราะหลังลบ/ตัด log เก่าทิ้ง id จะซ้ำกัน)
+function nextId(arr) {
+    let max = 0;
+    for (const item of arr) {
+        const n = Number(item?.id);
+        if (Number.isFinite(n) && n > max) max = n;
+    }
+    return max + 1;
 }
 
 let db = loadDatabase();
@@ -95,7 +146,7 @@ export function addLearnedPattern(pattern, type, confidence = 0.5) {
         existing.updatedAt = new Date().toISOString();
     } else {
         db.learnedPatterns.push({
-            id: db.learnedPatterns.length + 1,
+            id: nextId(db.learnedPatterns),
             pattern,
             type,
             confidence,
@@ -110,7 +161,7 @@ export function addLearnedPattern(pattern, type, confidence = 0.5) {
 export function logModeration(data) {
     const now = new Date();
     db.moderationLogs.push({
-        id: db.moderationLogs.length + 1,
+        id: nextId(db.moderationLogs),
         userId: data.userId,
         userTag: data.userTag,
         username: data.username,
@@ -142,7 +193,7 @@ export function getModerationLogs(limit = 50) {
 export function addAdminLog(entry) {
     const now = new Date();
     db.adminLogs.push({
-        id: db.adminLogs.length + 1,
+        id: nextId(db.adminLogs),
         action: entry.action,
         performedBy: entry.performedBy || null,
         details: entry.details || null,
@@ -170,7 +221,7 @@ export function addBlockedDomain(domain, category, addedBy = null) {
     const existing = db.blockedDomains.find(d => d.domain === domain);
     if (!existing) {
         db.blockedDomains.push({
-            id: db.blockedDomains.length + 1,
+            id: nextId(db.blockedDomains),
             domain,
             category,
             addedBy,
@@ -218,6 +269,13 @@ export function updateGuildSettings(guildId, settings) {
         updated_at: new Date().toISOString()
     };
     saveDatabase(db);
+}
+
+// คืนค่า false เฉพาะเมื่อ guild นั้นปิด moderation ไว้ชัดเจนผ่าน /settings moderation
+export function isGuildModerationEnabled(guildId) {
+    if (!guildId) return true;
+    const v = db.guildSettings[guildId]?.moderation_enabled;
+    return !(v === 0 || v === false);
 }
 
 // โหมดเฝ้ายาม: ล็อกบอทไว้ห้องเสียงเดียว ต่อ guild
@@ -290,13 +348,14 @@ export function addModerationWhitelistItem(item) {
     if (!db.moderationWhitelist) db.moderationWhitelist = [];
     const existing = db.moderationWhitelist.find(i => i.item === item);
     if (existing) return existing;
-    const entry = { id: (db.moderationWhitelist.length || 0) + 1, item, createdAt: new Date().toISOString() };
+    const entry = { id: nextId(db.moderationWhitelist), item, createdAt: new Date().toISOString() };
     db.moderationWhitelist.push(entry);
     saveDatabase(db);
     return entry;
 }
 
 export function removeModerationWhitelistItem(id) {
+    if (!db.moderationWhitelist) db.moderationWhitelist = [];
     const idx = db.moderationWhitelist.findIndex(p => p.id === Number(id));
     if (idx === -1) return false;
     db.moderationWhitelist.splice(idx, 1);
@@ -316,7 +375,7 @@ export function addGuildModerationWhitelistItem(guildId, item) {
     if (!db.guildSettings[guildId].moderationWhitelist) db.guildSettings[guildId].moderationWhitelist = [];
     const existing = db.guildSettings[guildId].moderationWhitelist.find(i => i.item === item);
     if (existing) return existing;
-    const entry = { id: (db.guildSettings[guildId].moderationWhitelist.length || 0) + 1, item, createdAt: new Date().toISOString() };
+    const entry = { id: nextId(db.guildSettings[guildId].moderationWhitelist), item, createdAt: new Date().toISOString() };
     db.guildSettings[guildId].moderationWhitelist.push(entry);
     saveDatabase(db);
     return entry;
@@ -331,6 +390,49 @@ export function removeGuildModerationWhitelistItem(guildId, id) {
     db.guildSettings[guildId].moderationWhitelist = arr;
     saveDatabase(db);
     return true;
+}
+
+// คำต้องห้ามที่ผู้ดูแลเพิ่มเองผ่าน /banword
+let bannedWordsVersion = 0;
+export function getBannedWordsVersion() { return bannedWordsVersion; }
+
+export function getCustomBannedWords() {
+    return db.customBannedWords || [];
+}
+
+export function addCustomBannedWord(word, type = 'profanity', addedBy = null) {
+    if (!db.customBannedWords) db.customBannedWords = [];
+    const normalized = String(word).trim().toLowerCase();
+    const existing = db.customBannedWords.find(w => w.word === normalized);
+    if (existing) return { entry: existing, created: false };
+    const entry = { id: nextId(db.customBannedWords), word: normalized, type, addedBy, createdAt: new Date().toISOString() };
+    db.customBannedWords.push(entry);
+    bannedWordsVersion++;
+    saveDatabase(db);
+    return { entry, created: true };
+}
+
+export function removeCustomBannedWord(idOrWord) {
+    if (!db.customBannedWords) return null;
+    const key = String(idOrWord).trim().toLowerCase();
+    const idx = db.customBannedWords.findIndex(w => String(w.id) === key || w.word === key);
+    if (idx === -1) return null;
+    const [removed] = db.customBannedWords.splice(idx, 1);
+    bannedWordsVersion++;
+    saveDatabase(db);
+    return removed;
+}
+
+// ใช้โดย /selfcheck: ทดสอบว่าเขียนไฟล์ในโฟลเดอร์ข้อมูลได้จริง
+export function checkDataWritable() {
+    const probe = join(dataDir, `.write-test-${process.pid}`);
+    try {
+        writeFileSync(probe, 'ok');
+        unlinkSync(probe);
+        return { ok: true, dir: dataDir, persistent: IS_PERSISTENT_DATA_DIR };
+    } catch (err) {
+        return { ok: false, dir: dataDir, persistent: IS_PERSISTENT_DATA_DIR, error: err?.message || String(err) };
+    }
 }
 
 export default db;

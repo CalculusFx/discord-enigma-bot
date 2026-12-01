@@ -1,14 +1,16 @@
 import { Events, EmbedBuilder } from 'discord.js';
 import config from '../config.js';
 import { getReply, isOnCooldown, isChatAllowed } from '../services/chat/chatService.js';
+import { isGuildModerationEnabled } from '../services/database.js';
 
 const SAKURA_LOG_CHANNEL = 'ห้องประชุมซากุระ🌸';
 
 export default {
     name: Events.MessageCreate,
     async execute(message, client) {
-        // Ignore bot messages
-        if (message.author.bot) return;
+        // Ignore bot messages (และข้อความนอกเซิร์ฟเวอร์ — โค้ดด้านล่างใช้ message.guild/member ตลอด)
+        if (message.author?.bot) return;
+        if (!message.guild) return;
 
         // Detect if the bot is mentioned (e.g. @Enigma Bot มีแฟนยัง)
         const isMentioned = message.mentions.has(client.user);
@@ -16,8 +18,8 @@ export default {
             ? message.content.replace(/<@!?\d+>/g, '').trim()
             : null;
 
-        // Skip moderation if disabled — but still handle mentions
-        if (!config.moderation.enabled) {
+        // Skip moderation if disabled (ทั้งระบบผ่าน env หรือเฉพาะ guild ผ่าน /settings moderation) — but still handle mentions
+        if (!config.moderation.enabled || !isGuildModerationEnabled(message.guild.id)) {
             if (isMentioned && mentionText && isChatAllowed(message.member) && !isOnCooldown(message.author.id)) {
                 try {
                     const VIP_ROLES = ['⁺₊✧ CEO ✧⁺₊', 'admin'];
@@ -68,8 +70,12 @@ export default {
                 const cutoff = Date.now() - (decayHours * 60 * 60 * 1000);
                 // fetch recent logs (limit 100 to give enough history) then filter by decay window
                 const userLogs = getModerationLogsByUser(message.author.id, 100);
+                // นับรวมทุกประเภทที่มีโทษ (คำหยาบ/พนัน/เหยียด/AI ฯลฯ) ใน guild นี้
+                // เดิมนับแยกตามประเภท ทำให้ถ้าโดนคนละประเภท (เช่น profanity → hate → ai_toxic) จะเห็น "ครั้งที่ 1" ตลอด
+                // ไม่นับ repetition (พิมพ์ซ้ำ) ซึ่งเป็นแบบแจ้งเตือนอย่างเดียว
                 const recentViolations = userLogs
-                    .filter(log => log.violationType === result.type)
+                    .filter(log => log.violationType !== 'repetition' && log.actionTaken !== 'logged')
+                    .filter(log => !log.guildId || log.guildId === message.guild.id)
                     .filter(log => {
                         const ts = new Date(log.timestamp).getTime();
                         return ts >= cutoff;
@@ -90,8 +96,9 @@ export default {
                 timeoutMinutes = Math.min(timeoutMinutes, DISCORD_MAX_MINUTES);
                 const timeoutMs = Math.max(0, Math.floor(timeoutMinutes) * 60 * 1000);
 
-        if (occurrences >= 3 && timeoutMinutes > 0) {
+                if (occurrences >= 3 && timeoutMinutes > 0) {
                     try {
+                        if (!message.member?.moderatable) throw new Error('member not moderatable');
             // Discord expects a duration in milliseconds but the library may accept minutes; ensure we pass a safe number
             // use timeout in milliseconds; clamp to safe integer range
             const safeTimeout = Math.min(timeoutMs, Number.MAX_SAFE_INTEGER);
@@ -116,7 +123,8 @@ export default {
                         } catch {}
                     } catch (err) {
                         // ไม่สามารถแบนได้ (เช่น bot ไม่มีสิทธิ์)
-                        await message.channel.send(`⛔ ไม่สามารถแบน ${message.author} ได้ (bot ไม่มีสิทธิ์หรือ role สูงกว่า)`);
+                        console.warn('[Moderation] timeout failed:', err?.message || err);
+                        await message.channel.send(`⛔ ไม่สามารถแบน ${message.author} ได้ (bot ไม่มีสิทธิ์หรือ role สูงกว่า)`).catch(() => {});
                     }
                 }
                 // Delete the message if auto-delete is enabled
@@ -126,7 +134,7 @@ export default {
                         console.log(`[Moderation] Deleted message from ${message.author.tag} (${message.author.id}) in #${message.channel.name}`);
                     } catch (err) {
                         console.error(`[Moderation] Failed to delete message:`, err);
-                        await message.channel.send(`❌ ไม่สามารถลบข้อความของ ${message.author} ได้ (อาจเกิดจาก Discord API หรือข้อจำกัดอื่น)`);
+                        await message.channel.send(`❌ ไม่สามารถลบข้อความของ ${message.author} ได้ (อาจเกิดจาก Discord API หรือข้อจำกัดอื่น)`).catch(() => {});
                     }
                 }
 
@@ -268,62 +276,14 @@ export default {
                     // ignore DB read errors
                 }
 
-                // Log to mod channel (try cache -> guild.fetch -> client.fetch)
-                if (config.moderation.logChannelId) {
-                    let logChannel = null;
-                    try {
-                        // Prefer guild-local channel cache
-                        logChannel = message.guild?.channels.cache.get(config.moderation.logChannelId) || null;
-                        // If not found in cache, try to fetch from the guild
-                        if (!logChannel && message.guild) {
-                            logChannel = await message.guild.channels.fetch(config.moderation.logChannelId).catch(() => null);
-                        }
-                        // As a last resort try global client fetch (useful if the configured channel is in another guild)
-                        if (!logChannel && client) {
-                            logChannel = await client.channels.fetch(config.moderation.logChannelId).catch(() => null);
-                        }
-                    } catch (fetchErr) {
-                        console.warn('[Moderation] Error fetching log channel:', fetchErr?.message || fetchErr);
-                        logChannel = null;
-                    }
-
-                    if (logChannel && typeof logChannel.send === 'function') {
-                        const now = new Date();
-                        const logEmbed = new EmbedBuilder()
-                            .setColor(config.colors.error)
-                            .setTitle('🛡️ Content Moderation Log')
-                            .addFields(
-                                { name: 'ผู้ใช้', value: `${message.author.tag} (${message.author.id})`, inline: true },
-                                { name: 'ช่อง', value: `${message.channel.name}`, inline: true },
-                                { name: 'ประเภทการละเมิด', value: result.type, inline: true },
-                                { name: 'เหตุผล', value: result.reason },
-                                { name: 'เนื้อหา', value: message.content.substring(0, 1000) || 'N/A' },
-                                { name: 'เวลา', value: now.toLocaleString('th-TH', { 
-                                    year: 'numeric', 
-                                    month: 'long', 
-                                    day: 'numeric',
-                                    hour: '2-digit', 
-                                    minute: '2-digit' 
-                                }), inline: true },
-                                { name: 'การดำเนินการ', value: config.moderation.autoDelete ? '🗑️ ลบข้อความ' : '⚠️ เตือน', inline: true }
-                            )
-                            .setTimestamp();
-
-                        await logChannel.send({ embeds: [logEmbed] }).catch(err => console.warn('[Moderation] Failed to send to log channel:', err?.message || err));
-                    } else {
-                        // Helpful debug log to indicate why mod logs may not appear
-                        console.warn('[Moderation] No valid log channel found for ID:', config.moderation.logChannelId);
-                    }
-                }
-
                 // Log to ห้องประชุมซากุระ🌸
                 try {
                     const now = new Date();
                     const thaiDate = now.toLocaleDateString('th-TH', { year: 'numeric', month: 'long', day: 'numeric' });
                     const thaiTime = now.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
-                    const allChannels = await message.guild?.channels.fetch().catch(() => null);
-                    const sakuraChannel = allChannels?.find(c => c?.name === SAKURA_LOG_CHANNEL && c.isTextBased?.());
+                    // ใช้ cache แทนการ fetch ช่องทั้งหมดทุกครั้งที่มีการละเมิด (เปลือง API และโดน rate limit ง่าย)
+                    const sakuraChannel = message.guild.channels.cache.find(c => c?.name === SAKURA_LOG_CHANNEL && c.isTextBased?.());
                     if (sakuraChannel) {
                         const sakuraEmbed = new EmbedBuilder()
                             .setColor(config.colors.error)
@@ -348,7 +308,7 @@ export default {
                         await sakuraChannel.send({ embeds: [sakuraEmbed] });
                     }
                 } catch (err) {
-                    console.error('[Moderation] ไม่สามารถส่ง log ไปที่ห้องประชุมซากุระ🌸:', err.message);
+                    console.error('[Moderation] ไม่สามารถส่ง log ไปที่ห้องประชุมซากุระ🌸:', err?.message || err);
                 }
 
                 // Learn from this violation (include meta for guild and source)
@@ -379,7 +339,7 @@ export default {
 
                         if (attachmentResult && attachmentResult.isViolation) {
                             if (config.moderation.autoDelete && message.deletable) {
-                                await message.delete();
+                                await message.delete().catch(err => console.warn('[Moderation] Failed to delete attachment message:', err?.message || err));
                             }
 
                             console.log(`[MODERATION] Attachment violation from ${message.author.tag}: ${attachmentResult.reason}`);

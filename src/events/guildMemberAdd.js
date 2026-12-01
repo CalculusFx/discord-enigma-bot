@@ -59,7 +59,7 @@ export default {
                 }
             }
             if (!target) {
-                target = member.guild.channels.cache.find(c => c.isTextBased && c.viewable && c.permissionsFor(member.guild.members.me).has('SendMessages')) || null;
+                target = member.guild.channels.cache.find(c => c.isTextBased?.() && c.viewable && c.permissionsFor(member.guild.members.me)?.has('SendMessages')) || null;
             }
 
             if (!target) return;

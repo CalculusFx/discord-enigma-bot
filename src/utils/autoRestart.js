@@ -24,14 +24,15 @@ async function findLogChannel() {
     return null;
 }
 
-async function doRestart(source, err) {
+async function doRestart(source, err, { level = 'error', announceText = RESTART_ANNOUNCE_TEXT } = {}) {
     if (isRestarting) return;
     isRestarting = true;
 
-    console.error(`[FATAL] ${source}:`, err);
+    if (level === 'error') console.error(`[FATAL] ${source}:`, err);
+    else console.log(`[Restart] ${source}: ${err?.message || err}`);
 
     const notify = async () => {
-        await report('error', source, err, { 'การดำเนินการ': '🔄 กำลังรีสตาร์ทระบบทั้งหมด' }).catch(() => {});
+        await report(level, source, err, { 'การดำเนินการ': '🔄 กำลังรีสตาร์ทระบบทั้งหมด' }).catch(() => {});
 
         try {
             const voiceChannels = _client.guilds.cache
@@ -40,7 +41,7 @@ async function doRestart(source, err) {
             // speakAndWait() เข้าคิวเหมือน speak() ปกติ (กันเสียงซ้อนกับประกาศอื่นในห้องเดียวกัน)
             // แต่ resolve ก็ต่อเมื่อเล่นจบจริง เพื่อให้แน่ใจว่าประกาศเล่นจบก่อน process.exit()
             await Promise.allSettled(
-                voiceChannels.map(ch => _client.ttsService.speakAndWait(ch, RESTART_ANNOUNCE_TEXT))
+                voiceChannels.map(ch => _client.ttsService.speakAndWait(ch, announceText))
             );
         } catch (ttsErr) {
             console.error('[AutoRestart] TTS announce failed:', ttsErr?.message || ttsErr);
@@ -54,7 +55,24 @@ async function doRestart(source, err) {
     ]);
 
     console.error(`[AutoRestart] Restarting process due to: ${source}`);
+    try { _client?.destroy(); } catch {}
+    // exit code ต้องไม่ใช่ 0 — Railway (restartPolicyType: ON_FAILURE) จะสั่งรันโปรเซสใหม่ให้เฉพาะตอน exit แบบ error
     process.exit(1);
+}
+
+export function isRestartInProgress() {
+    return isRestarting;
+}
+
+/**
+ * รีสตาร์ทโดยผู้ดูแล (คำสั่ง /restart) — ไม่ต้องรออนุมัติแม้โหมดเฝ้ายามทำงานอยู่ เพราะผู้ดูแลสั่งเองโดยตรง
+ */
+export async function manualRestart(requestedBy, reason = '') {
+    const msg = `รีสตาร์ทโดยผู้ดูแล ${requestedBy}${reason ? ` — ${reason}` : ''}`;
+    await doRestart('ManualRestart', msg, {
+        level: 'info',
+        announceText: 'ผู้ดูแลสั่งรีสตาร์ทระบบ บอทจะกลับมาในอีกสักครู่',
+    });
 }
 
 async function requestApproval(source, err) {

@@ -49,7 +49,19 @@ export function getYtAudioStream(url) {
     });
 
     // pipe yt-dlp -> ffmpeg
+    // ต้องมี error listener บน stdin เสมอ: ถ้า ffmpeg ปิดก่อน yt-dlp เขียนเสร็จจะเกิด EPIPE
+    // ซึ่งถ้าไม่มีคนรับจะกลายเป็น uncaughtException แล้วบอทรีสตาร์ททั้งตัว
+    ffmpeg.stdin.on('error', (err) => {
+        if (err?.code !== 'EPIPE') console.error('[ytDlpAudio Debug]: ffmpeg.stdin error:', err);
+    });
+    ytdlp.stdout.on('error', (err) => {
+        console.error('[ytDlpAudio Debug]: yt-dlp.stdout error:', err);
+    });
     ytdlp.stdout.pipe(ffmpeg.stdin);
+
+    // ปิดอีกฝั่งเมื่อฝั่งใดฝั่งหนึ่งจบ กัน process ค้าง (zombie yt-dlp/ffmpeg)
+    ffmpeg.on('close', () => { if (ytdlp.exitCode === null) ytdlp.kill('SIGKILL'); });
+    ytdlp.on('error', () => { if (ffmpeg.exitCode === null) ffmpeg.kill('SIGKILL'); });
 
     ytdlp.stderr.on('data', data => {
         console.error('[yt-dlp]', data.toString());

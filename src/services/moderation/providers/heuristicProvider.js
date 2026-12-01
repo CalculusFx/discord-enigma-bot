@@ -132,6 +132,113 @@ const GAMBLING_CHECKS = (function buildChecks() {
     });
 })();
 
+/**
+ * ตรวจว่าข้อความตรงกับ whitelist (ระดับ guild หรือทั้งระบบ) หรือไม่
+ * @returns {object|null} รายการ whitelist ที่ตรง หรือ null
+ */
+export async function matchWhitelist(content, guildId = null) {
+    if (typeof content !== 'string') content = String(content ?? '');
+    const lower = content.toLowerCase();
+    try {
+        const db = await import('../../database.js');
+        // check guild-level whitelist first
+        if (guildId && typeof db.getGuildModerationWhitelist === 'function') {
+            const gw = db.getGuildModerationWhitelist(guildId);
+            if (Array.isArray(gw) && gw.length > 0) {
+                for (const w of gw) {
+                    if (!w || !w.item) continue;
+                    try {
+                        const raw = String(w.item);
+                        if (/^\/.+\/[a-z]*$/i.test(raw)) {
+                            const lastSlash = raw.lastIndexOf('/');
+                            const pattern = raw.slice(1, lastSlash);
+                            const flags = raw.slice(lastSlash + 1) || 'iu';
+                            const r = new RegExp(pattern, flags);
+                            if (r.test(content)) return w;
+                            continue;
+                        }
+                        const key = raw.toLowerCase();
+                        const escapeRegex = _esc;
+                        const tokenPattern = `(^|[^\\p{L}\\p{N}])${escapeRegex(key)}($|[^\\p{L}\\p{N}])`;
+                        const r = new RegExp(tokenPattern, 'iu');
+                        if (r.test(content)) return w;
+                    } catch {}
+                }
+            }
+        }
+
+        const { getModerationWhitelist } = db;
+        const whitelist = getModerationWhitelist();
+        if (Array.isArray(whitelist) && whitelist.length > 0) {
+            const escapeRegex = _esc;
+            for (const w of whitelist) {
+                if (!w || !w.item) continue;
+                const raw = String(w.item);
+                // support raw regex if stored like /pattern/flags
+                if (/^\/.+\/[a-z]*$/i.test(raw)) {
+                    try {
+                        const lastSlash = raw.lastIndexOf('/');
+                        const pattern = raw.slice(1, lastSlash);
+                        const flags = raw.slice(lastSlash + 1) || 'iu';
+                        const r = new RegExp(pattern, flags);
+                        if (r.test(content)) return w;
+                        continue;
+                    } catch (err) {
+                        // fallthrough to literal matching
+                    }
+                }
+
+                const key = raw.toLowerCase();
+                // Use Unicode-aware boundary: match if item appears as a standalone token
+                // or as substring when appropriate. Use Unicode property escapes to identify letters/numbers.
+                const tokenPattern = `(^|[^\\p{L}\\p{N}])${escapeRegex(key)}($|[^\\p{L}\\p{N}])`;
+                try {
+                    const r = new RegExp(tokenPattern, 'iu');
+                    if (r.test(content)) return w;
+                } catch (err) {
+                    // fallback to simple substring
+                    if (lower.includes(key)) return w;
+                }
+            }
+        }
+    } catch (err) {
+        // ignore DB errors and continue
+    }
+
+    return null;
+}
+
+/**
+ * ลบคำที่อยู่ใน whitelist ออกจากข้อความ (แทนด้วยช่องว่าง) เพื่อให้ตรวจส่วนที่เหลือต่อได้
+ * ต่างจาก matchWhitelist ที่ยกเว้นทั้งข้อความ — วิธีนี้กันการแนบคำใน whitelist เพื่อพิมพ์คำหยาบผ่าน
+ */
+export async function stripWhitelist(content, guildId = null) {
+    let out = typeof content === 'string' ? content : String(content ?? '');
+    try {
+        const db = await import('../../database.js');
+        const items = [
+            ...(guildId ? (db.getGuildModerationWhitelist(guildId) || []) : []),
+            ...(db.getModerationWhitelist() || []),
+        ];
+        for (const w of items) {
+            if (!w?.item) continue;
+            const raw = String(w.item);
+            try {
+                let rx;
+                if (/^\/.+\/[a-z]*$/i.test(raw)) {
+                    const lastSlash = raw.lastIndexOf('/');
+                    const flags = raw.slice(lastSlash + 1) || 'iu';
+                    rx = new RegExp(raw.slice(1, lastSlash), flags.includes('g') ? flags : flags + 'g');
+                } else {
+                    rx = new RegExp(_esc(raw.toLowerCase()), 'giu');
+                }
+                out = out.replace(rx, ' ');
+            } catch {}
+        }
+    } catch {}
+    return out;
+}
+
 export async function check(content, config, guildId = null) {
     if (typeof content !== 'string') content = String(content ?? '');
     const lower = content.toLowerCase();
@@ -150,71 +257,8 @@ export async function check(content, config, guildId = null) {
         .replace(/7/g, 't').replace(/8/g, 'b').replace(/6/g, 'g');
 
     // Check moderation whitelist (DB)
-    try {
-        const db = await import('../../database.js');
-        // check guild-level whitelist first
-        if (guildId && typeof db.getGuildModerationWhitelist === 'function') {
-            const gw = db.getGuildModerationWhitelist(guildId);
-            if (Array.isArray(gw) && gw.length > 0) {
-                for (const w of gw) {
-                    if (!w || !w.item) continue;
-                    try {
-                        const raw = String(w.item);
-                        if (/^\/.+\/[a-z]*$/i.test(raw)) {
-                            const lastSlash = raw.lastIndexOf('/');
-                            const pattern = raw.slice(1, lastSlash);
-                            const flags = raw.slice(lastSlash + 1) || 'iu';
-                            const r = new RegExp(pattern, flags);
-                            if (r.test(content)) return { isViolation: false, whitelistMatched: w };
-                            continue;
-                        }
-                        const key = raw.toLowerCase();
-                        const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\\]\\]/g, '\\$&');
-                        const tokenPattern = `(^|[^\\p{L}\\p{N}])${escapeRegex(key)}($|[^\\p{L}\\p{N}])`;
-                        const r = new RegExp(tokenPattern, 'iu');
-                        if (r.test(content)) return { isViolation: false, whitelistMatched: w };
-                    } catch {}
-                }
-            }
-        }
-
-        const { getModerationWhitelist } = db;
-        const whitelist = getModerationWhitelist();
-        if (Array.isArray(whitelist) && whitelist.length > 0) {
-            const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\\]\\]/g, '\\$&');
-            for (const w of whitelist) {
-                if (!w || !w.item) continue;
-                const raw = String(w.item);
-                // support raw regex if stored like /pattern/flags
-                if (/^\/.+\/[a-z]*$/i.test(raw)) {
-                    try {
-                        const lastSlash = raw.lastIndexOf('/');
-                        const pattern = raw.slice(1, lastSlash);
-                        const flags = raw.slice(lastSlash + 1) || 'iu';
-                        const r = new RegExp(pattern, flags);
-                        if (r.test(content)) return { isViolation: false, whitelistMatched: w };
-                        continue;
-                    } catch (err) {
-                        // fallthrough to literal matching
-                    }
-                }
-
-                const key = raw.toLowerCase();
-                // Use Unicode-aware boundary: match if item appears as a standalone token
-                // or as substring when appropriate. Use Unicode property escapes to identify letters/numbers.
-                const tokenPattern = `(^|[^\\p{L}\\p{N}])${escapeRegex(key)}($|[^\\p{L}\\p{N}])`;
-                try {
-                    const r = new RegExp(tokenPattern, 'iu');
-                    if (r.test(content)) return { isViolation: false, whitelistMatched: w };
-                } catch (err) {
-                    // fallback to simple substring
-                    if (lower.includes(key)) return { isViolation: false, whitelistMatched: w };
-                }
-            }
-        }
-    } catch (err) {
-        // ignore DB errors and continue
-    }
+    const wl = await matchWhitelist(content, guildId);
+    if (wl) return { isViolation: false, whitelistMatched: wl };
 
     // quick URL spam check
     const urlCount = (lower.match(/https?:\/\//g) || []).length;
@@ -240,6 +284,9 @@ export async function check(content, config, guildId = null) {
 
     // Quick profanity token check: catch base profane tokens even when suffixed (e.g., 'ควยบอท')
     // Also checks evasion-bypass variants to catch inserted separators/foreign characters.
+    // ตัด "หีบ" (กล่อง/หีบ) ออกก่อนตรวจคำหยาบ ไม่ให้ไปตรงกับ "หี"
+    const dropFalse = (t) => t.replace(/หีบ/g, ' ');
+    const pLower = dropFalse(lower), pNosep = dropFalse(nosep), pThai = dropFalse(thaionly);
     for (const p of profanity) {
         const lp = p.toLowerCase();
         const isThai = /[\u0E00-\u0E7F]/.test(lp);
@@ -249,34 +296,34 @@ export async function check(content, config, guildId = null) {
         try {
             const tokenPattern = `(^|[^\\p{L}\\p{N}])${lp}($|[^\\p{L}\\p{N}])`;
             const r = new RegExp(tokenPattern, 'iu');
-            if (r.test(lower)) return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต' };
+            if (r.test(pLower)) return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต' };
         } catch (e) {
-            if (lower.includes(lp)) return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต' };
+            if (pLower.includes(lp)) return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต' };
         }
 
         // 2. Suffix match: profane base followed by letters (e.g., ควยบอท, สัสอีกรอบ)
-        if (lower.includes(lp) && /\p{L}/u.test(lower[lower.indexOf(lp) + lp.length] || '')) {
+        if (pLower.includes(lp) && /\p{L}/u.test(pLower[pLower.indexOf(lp) + lp.length] || '')) {
             return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต' };
         }
 
-        // 3. Separator bypass: check nosep variant (catches "ส ั ส", "ส.ั.ส", "f.u.c.k")
-        if (nosep.includes(lp)) return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต (เลี่ยงด้วยสัญลักษณ์)' };
+        // 3. Separator bypass: check pNosep variant (catches "ส ั ส", "ส.ั.ส", "f.u.c.k")
+        if (pNosep.includes(lp)) return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต (เลี่ยงด้วยสัญลักษณ์)' };
 
-        // 4. Thai-word foreign-insertion bypass: check thaionly variant (catches "สhัeส")
-        if (isThai && thaionly.includes(lp)) return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต (เลี่ยงด้วยตัวอักษรต่างภาษา)' };
+        // 4. Thai-word foreign-insertion bypass: check pThai variant (catches "สhัeส")
+        if (isThai && pThai.includes(lp)) return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต (เลี่ยงด้วยตัวอักษรต่างภาษา)' };
 
         // 5. Latin-word noise bypass: check latinonly and leet variants (catches "f_u_c_k", "sh1t")
         if (isLatin && (latinonly.includes(lp) || leet.includes(lp))) return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต (เลี่ยงด้วยสัญลักษณ์)' };
 
         // 6. Evasion regex: catches insertion of non-letter separators between each char (e.g., "ส ั ส", "ส@ัส")
         try {
-            if (evasionRegex(lp).test(lower)) return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต (เลี่ยงด้วยอักขระแทรก)' };
+            if (evasionRegex(lp).test(pLower)) return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต (เลี่ยงด้วยอักขระแทรก)' };
         } catch (e) { /* ignore */ }
 
         // 7. Thai evasion regex: catches Thai words with non-Thai chars inserted between Thai chars
         if (isThai) {
             try {
-                if (thaiEvasionRegex(lp).test(lower)) return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต (เลี่ยงด้วยตัวอักษรแทรก)' };
+                if (thaiEvasionRegex(lp).test(pLower)) return { isViolation: true, type: 'profanity', pattern: p, reason: 'คำหยาบคายไม่อนุญาต (เลี่ยงด้วยตัวอักษรแทรก)' };
             } catch (e) { /* ignore */ }
         }
     }

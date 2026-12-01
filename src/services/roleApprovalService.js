@@ -1,9 +1,10 @@
-import { writeFileSync, readFileSync, existsSync } from 'fs';
+import { DATA_DIR } from './database.js';
+import { writeFileSync, readFileSync, existsSync, renameSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const FILE = join(__dirname, '../../data/role-approvals.json');
+const FILE = join(DATA_DIR, 'role-approvals.json');
 
 function load() {
     try {
@@ -13,7 +14,12 @@ function load() {
 }
 
 function save(data) {
-    writeFileSync(FILE, JSON.stringify(data, null, 2));
+    try {
+        writeFileSync(`${FILE}.tmp`, JSON.stringify(data, null, 2));
+        renameSync(`${FILE}.tmp`, FILE);
+    } catch (err) {
+        console.error('[RoleApproval] Failed to save pending requests:', err?.message || err);
+    }
 }
 
 // requestId -> { roleName, roleColor, roleHoist, roleMentionable, rolePermissions, requesterId, requesterTag, guildId }

@@ -27,7 +27,7 @@ try { require('@noble/ciphers/chacha'); } catch(e) {}
 try { require('@noble/ciphers/webcrypto'); } catch(e) {}
 try { require('tweetnacl'); } catch(e) {}
 
-import { Client, Collection, GatewayIntentBits, Partials } from 'discord.js';
+import { Client, Collection, Events, GatewayIntentBits, Partials } from 'discord.js';
 import { Player } from 'discord-player';
 import { YoutubeiExtractor } from 'discord-player-youtubei';
 import { DefaultExtractors } from '@discord-player/extractor';
@@ -126,14 +126,32 @@ async function loadEvents() {
     for (const file of eventFiles) {
         const filePath = join(eventsPath, file);
         const event = await import(filePath);
-        
+
+        // ครอบ execute ไว้เสมอ: ถ้า handler โยน error/promise reject ออกมา
+        // จะได้แค่ log + รายงาน แทนที่จะกลายเป็น unhandledRejection แล้วทำให้บอทรีสตาร์ททั้งตัว
+        const handler = (...args) => {
+            Promise.resolve()
+                .then(() => event.default.execute(...args, client))
+                .catch(err => {
+                    console.error(`[Event:${event.default.name}] handler error:`, err);
+                    report('error', `Event:${event.default.name}`, err);
+                });
+        };
+
         if (event.default.once) {
-            client.once(event.default.name, (...args) => event.default.execute(...args, client));
+            client.once(event.default.name, handler);
         } else {
-            client.on(event.default.name, (...args) => event.default.execute(...args, client));
+            client.on(event.default.name, handler);
         }
         console.log(`✅ Loaded event: ${event.default.name}`);
     }
+}
+
+// ส่งข้อความไปห้องที่สั่งเพลง — ห้าม throw (เช่นบอทไม่มีสิทธิ์ส่งข้อความ/ห้องถูกลบ)
+function safeSend(queue, payload) {
+    const channel = queue?.metadata?.channel;
+    if (!channel?.send) return;
+    channel.send(payload).catch(err => console.warn('[Player] Failed to send message:', err?.message || err));
 }
 
 // Player events
@@ -144,53 +162,52 @@ player.events.on('playerStart', (queue, track) => {
         description: `**[${track.title}](${track.url})**`,
         thumbnail: { url: track.thumbnail },
         fields: [
-            { name: 'ระยะเวลา', value: track.duration, inline: true },
+            { name: 'ระยะเวลา', value: track.duration || '-', inline: true },
             { name: 'ขอโดย', value: track.requestedBy?.toString() || 'Unknown', inline: true },
         ],
     };
-    queue.metadata.channel.send({ embeds: [embed] });
+    safeSend(queue, { embeds: [embed] });
 });
 
 player.events.on('audioTrackAdd', (queue, track) => {
     if (queue.tracks.size > 0) {
-        queue.metadata.channel.send(`✅ เพิ่ม **${track.title}** ในคิวแล้ว (ลำดับที่ ${queue.tracks.size})`);
+        safeSend(queue, `✅ เพิ่ม **${track.title}** ในคิวแล้ว (ลำดับที่ ${queue.tracks.size})`);
     }
 });
 
 player.events.on('emptyQueue', (queue) => {
-    queue.metadata.channel.send('🎵 คิวเพลงหมดแล้ว');
+    safeSend(queue, '🎵 คิวเพลงหมดแล้ว');
 });
 
 player.events.on('error', (queue, error) => {
-    console.error('❌ PLAYER ERROR:', error.message);
+    console.error('❌ PLAYER ERROR:', error?.message || error);
     report('error', 'PlayerError', error, {
         'Guild': queue?.guild?.name ?? '-',
         'Track': queue?.currentTrack?.title ?? '-',
     });
-    if (queue?.metadata?.channel) {
-        queue.metadata.channel.send(`❌ เกิดข้อผิดพลาด: ${error.message}`).catch(() => {});
-    }
+    safeSend(queue, `❌ เกิดข้อผิดพลาด: ${error?.message || error}`);
 });
 
 player.events.on('playerError', (queue, error) => {
-    console.error('❌ PLAYER ERROR (playerError):', error.message);
+    console.error('❌ PLAYER ERROR (playerError):', error?.message || error);
     report('error', 'PlayerError', error, {
         'Guild': queue?.guild?.name ?? '-',
         'Track': queue?.currentTrack?.title ?? '-',
     });
-    if (queue?.metadata?.channel) {
-        queue.metadata.channel.send(`❌ เกิดข้อผิดพลาดในการเล่นเพลง: ${error.message}`).catch(() => {});
-    }
+    safeSend(queue, `❌ เกิดข้อผิดพลาดในการเล่นเพลง: ${error?.message || error}`);
 });
 
-player.events.on('debug', async (queue, message) => {
-    console.log(`[Player Debug]: ${message}`);
-});
+// log debug ของ player เฉพาะเมื่อเปิด PLAYER_DEBUG=true (ปกติจะ spam log มากจนหา error จริงไม่เจอ)
+if (process.env.PLAYER_DEBUG === 'true') {
+    player.events.on('debug', (queue, message) => {
+        console.log(`[Player Debug]: ${message}`);
+    });
+}
 
 player.events.on('connection', (queue) => {
     console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
     console.log('✅ VOICE CONNECTION ESTABLISHED:');
-    console.log('Guild:', queue.guild.name);
+    console.log('Guild:', queue.guild?.name);
     console.log('Channel:', queue.channel?.name);
     console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
 });
@@ -198,7 +215,7 @@ player.events.on('connection', (queue) => {
 player.events.on('disconnect', (queue) => {
     console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
     console.log('🔌 VOICE DISCONNECTED:');
-    console.log('Guild:', queue.guild.name);
+    console.log('Guild:', queue.guild?.name);
     console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
 });
 
@@ -209,10 +226,26 @@ process.on('uncaughtException', err => {
     triggerFatalError('UncaughtException', err);
 });
 
+// promise ที่ reject โดยไม่มีใคร catch ส่วนใหญ่เป็น error ชั่วคราว (เช่น Discord API/network สะดุด,
+// ส่งข้อความไม่สำเร็จ) ไม่ได้ทำให้ state ของ process เสีย — จึงแค่ log + รายงาน ไม่ต้องรีสตาร์ททั้งบอท
+// (เดิมรีสตาร์ททุกครั้ง ทำให้เพลง/การเชื่อมต่อเสียงหลุดบ่อยโดยไม่จำเป็น)
 process.on('unhandledRejection', reason => {
     const err = reason instanceof Error ? reason : new Error(String(reason));
-    triggerFatalError('UnhandledRejection', err);
+    console.error('[UnhandledRejection]', err);
+    report('error', 'UnhandledRejection', err).catch(() => {});
 });
+
+// Railway ส่ง SIGTERM ตอน redeploy — ปิดการเชื่อมต่อให้เรียบร้อยก่อนออก
+let shuttingDown = false;
+for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.on(signal, () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.log(`[Shutdown] Received ${signal}, closing connections...`);
+        try { client.destroy(); } catch {}
+        setTimeout(() => process.exit(0), 1000);
+    });
+}
 
 // โหมดเฝ้ายาม: ถ้า guild ไหนเปิดไว้ก่อน restart/deploy ให้บอทกลับเข้าห้องที่ล็อกไว้ทันทีตอนออนไลน์
 async function rejoinGuardChannels() {
@@ -240,10 +273,16 @@ async function start() {
         await loadCommands();
         await loadEvents();
 
-        await client.login(config.token);
         setReporterClient(client);
         setRestartClient(client);
-        await rejoinGuardChannels();
+
+        // client.login() resolve ก่อนที่ guild cache จะพร้อม — ต้องรอ ClientReady ก่อนค่อยกลับเข้าห้องเฝ้ายาม
+        client.once(Events.ClientReady, () => {
+            rejoinGuardChannels().catch(err => console.error('[GuardMode] rejoin failed:', err?.message || err));
+        });
+
+        if (!config.token) throw new Error('DISCORD_TOKEN is not set');
+        await client.login(config.token);
     } catch (error) {
         console.error('Failed to start bot:', error);
         process.exit(1);

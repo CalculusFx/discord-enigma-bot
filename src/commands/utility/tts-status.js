@@ -1,6 +1,5 @@
 import { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder } from 'discord.js';
 import config from '../../config.js';
-import { default as db } from '../../services/database.js';
 
 export default {
     data: new SlashCommandBuilder()
@@ -12,7 +11,7 @@ export default {
         await interaction.deferReply({ flags: 64 });
 
         try {
-            const ttsService = client.services?.tts;
+            const ttsService = client.ttsService;
             const stats = ttsService?.stats || { cacheHits: 0, cacheMisses: 0, lastOpenAIResponse: null };
             const provider = config.tts.provider === 'auto' ? (config.openai.apiKey ? 'openai (auto)' : 'google (auto)') : config.tts.provider;
             const rate = config.tts.rateLimit || {};

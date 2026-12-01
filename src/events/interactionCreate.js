@@ -1,5 +1,4 @@
-import { MessageFlags } from 'discord.js';
-import { Events } from 'discord.js';
+import { MessageFlags, Events, PermissionFlagsBits } from 'discord.js';
 import { pending, removeRequest } from '../services/roleApprovalService.js';
 import { report } from '../utils/errorReporter.js';
 import { handleRestartDecision } from '../utils/autoRestart.js';
@@ -7,11 +6,35 @@ import { handleRestartDecision } from '../utils/autoRestart.js';
 const CEO_ROLES = ['⁺₊✧ CEO ✧⁺₊', 'admin'];
 const APPROVER_ROLES = ['⁺₊✧ CEO ✧⁺₊', 'admin ⁺₊✧', '✩‧₊˚ แม่บ้าน ✩‧₊˚'];
 
+// ตอบ interaction แบบปลอดภัย: เลือก reply/followUp ให้ถูก และไม่ throw ถ้า interaction หมดอายุไปแล้ว
+async function safeEphemeral(interaction, content) {
+    try {
+        const payload = { content, flags: MessageFlags.Ephemeral };
+        if (interaction.replied || interaction.deferred) await interaction.followUp(payload);
+        else await interaction.reply(payload);
+    } catch (err) {
+        console.warn('[Interaction] Failed to send ephemeral reply:', err?.message || err);
+    }
+}
+
+// ปิดปุ่มทั้งหมดในข้อความเดิม (ใช้ toJSON เพื่อให้ได้ object ที่ส่งกลับ Discord ได้จริง)
+function disabledComponents(message) {
+    return (message?.components || []).map(r => {
+        const row = typeof r.toJSON === 'function' ? r.toJSON() : r;
+        return { ...row, components: (row.components || []).map(c => ({ ...c, disabled: true })) };
+    });
+}
+
+function baseEmbed(message) {
+    const e = message?.embeds?.[0];
+    return e ? (typeof e.toJSON === 'function' ? e.toJSON() : { ...e.data }) : {};
+}
+
 export default {
     name: Events.InteractionCreate,
     async execute(interaction, client) {
         // handle button interactions for moderation approve/reject
-        if (interaction.isButton && interaction.customId) {
+        if (interaction.isButton()) {
             try {
                 const idRaw = interaction.customId;
 
@@ -28,13 +51,15 @@ export default {
                     if (!req) {
                         return interaction.reply({ content: '⚠️ ไม่พบคำขอนี้ อาจถูกจัดการไปแล้วครับ', flags: MessageFlags.Ephemeral });
                     }
+                    // ลบคำขอออกทันที (ก่อน await ใดๆ) กันกรณีกดปุ่มซ้ำ/กดพร้อมกันสองคนแล้วสร้าง role ซ้ำ
+                    removeRequest(requestId);
 
                     const guild = client.guilds.cache.get(req.guildId) || await client.guilds.fetch(req.guildId).catch(() => null);
                     const requester = await client.users.fetch(req.requesterId).catch(() => null);
 
                     if (action === 'role_approve') {
                         // สร้าง role จริง
-                        const newRole = await guild.roles.create({
+                        const newRole = !guild ? null : await guild.roles.create({
                             name: req.roleName,
                             color: req.roleColor || 0,
                             hoist: req.roleHoist,
@@ -43,27 +68,17 @@ export default {
                             reason: `อนุมัติโดย ${interaction.user.tag}`,
                         }).catch(err => { console.error('[RoleApproval] create error:', err); return null; });
 
-                        removeRequest(requestId);
-
-                        const disabledRow = interaction.message.components.map(r => ({
-                            ...r.toJSON(), components: r.toJSON().components.map(c => ({ ...c, disabled: true }))
-                        }));
                         await interaction.update({
-                            embeds: [{ ...interaction.message.embeds[0].toJSON(), color: 0x57F287, footer: { text: `✅ อนุมัติโดย ${interaction.user.tag}` } }],
-                            components: disabledRow,
+                            embeds: [{ ...baseEmbed(interaction.message), color: 0x57F287, footer: { text: newRole ? `✅ อนุมัติโดย ${interaction.user.tag}` : `⚠️ อนุมัติโดย ${interaction.user.tag} แต่สร้าง role ไม่สำเร็จ` } }],
+                            components: disabledComponents(interaction.message),
                         });
 
                         if (requester) await requester.send(`✅ Role **${req.roleName}** ของคุณได้รับการอนุมัติจาก CEO แล้วครับ${newRole ? ` → ${newRole}` : ''}`).catch(() => null);
 
                     } else {
-                        removeRequest(requestId);
-
-                        const disabledRow = interaction.message.components.map(r => ({
-                            ...r.toJSON(), components: r.toJSON().components.map(c => ({ ...c, disabled: true }))
-                        }));
                         await interaction.update({
-                            embeds: [{ ...interaction.message.embeds[0].toJSON(), color: 0xED4245, footer: { text: `❌ ปฏิเสธโดย ${interaction.user.tag}` } }],
-                            components: disabledRow,
+                            embeds: [{ ...baseEmbed(interaction.message), color: 0xED4245, footer: { text: `❌ ปฏิเสธโดย ${interaction.user.tag}` } }],
+                            components: disabledComponents(interaction.message),
                         });
 
                         if (requester) await requester.send(`❌ คำขอสร้าง role **${req.roleName}** ถูกปฏิเสธโดย CEO ครับ`).catch(() => null);
@@ -84,17 +99,18 @@ export default {
                     if (!req) {
                         return interaction.reply({ content: '⚠️ ไม่พบคำขอนี้ อาจถูกจัดการไปแล้ว', flags: MessageFlags.Ephemeral });
                     }
+                    // ลบคำขอออกทันที กันกดซ้ำ/กดพร้อมกัน
+                    removeRequest(requestId);
 
                     const guild = client.guilds.cache.get(req.guildId) ?? await client.guilds.fetch(req.guildId).catch(() => null);
                     const requester = await client.users.fetch(req.requesterId).catch(() => null);
 
-                    const disabledRow = interaction.message.components.map(r => ({
-                        ...r.toJSON(), components: r.toJSON().components.map(c => ({ ...c, disabled: true }))
-                    }));
+                    const disabledRow = disabledComponents(interaction.message);
 
                     if (action === 'assign_approve') {
                         let assignOk = false;
                         try {
+                            if (!guild) throw new Error('guild not found');
                             const guildMember = await guild.members.fetch(req.requesterId);
                             await guildMember.roles.add(req.roleId, `อนุมัติโดย ${interaction.user.tag}`);
                             assignOk = true;
@@ -102,10 +118,8 @@ export default {
                             console.error('[RoleAssign] assign error:', err);
                         }
 
-                        removeRequest(requestId);
-
                         await interaction.update({
-                            embeds: [{ ...interaction.message.embeds[0].toJSON(), color: 0x57F287, footer: { text: `✅ อนุมัติโดย ${interaction.user.tag}` } }],
+                            embeds: [{ ...baseEmbed(interaction.message), color: 0x57F287, footer: { text: `✅ อนุมัติโดย ${interaction.user.tag}` } }],
                             components: disabledRow,
                         });
 
@@ -118,10 +132,8 @@ export default {
                         }
 
                     } else {
-                        removeRequest(requestId);
-
                         await interaction.update({
-                            embeds: [{ ...interaction.message.embeds[0].toJSON(), color: 0xED4245, footer: { text: `❌ ปฏิเสธโดย ${interaction.user.tag}` } }],
+                            embeds: [{ ...baseEmbed(interaction.message), color: 0xED4245, footer: { text: `❌ ปฏิเสธโดย ${interaction.user.tag}` } }],
                             components: disabledRow,
                         });
 
@@ -140,6 +152,12 @@ export default {
 
                 // ── Moderation pattern buttons ─────────────────────────────
                 if (idRaw.startsWith('mod_approve:') || idRaw.startsWith('mod_reject:')) {
+                    // เดิมไม่มีการเช็คสิทธิ์ — ใครก็ได้ที่เห็นข้อความสามารถกดอนุมัติ/ลบ pattern ได้
+                    const canModerate = (interaction.member?.roles?.cache?.some(r => CEO_ROLES.includes(r.name)) ?? false)
+                        || (interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages) ?? false);
+                    if (!canModerate) {
+                        return interaction.reply({ content: '❌ เฉพาะ CEO / admin หรือผู้มีสิทธิ์ Manage Messages เท่านั้น', flags: MessageFlags.Ephemeral });
+                    }
                     const [action, encoded] = idRaw.split(':');
                     const patternId = decodeURIComponent(encoded || '');
                     // if patternId looks numeric, pass as number
@@ -150,29 +168,27 @@ export default {
                             try {
                                 const orig = interaction.message;
                                 const embed = orig.embeds?.[0];
-                                const updatedEmbed = embed ? { ...embed.data } : { title: 'Pattern approved' };
+                                const updatedEmbed = embed ? baseEmbed(orig) : { title: 'Pattern approved' };
                                 const actor = `${interaction.user.tag}`;
                                 const now = new Date().toISOString();
                                 updatedEmbed.footer = { text: `Approved by ${actor} • ${now}` };
-                                const disabledRow = orig.components?.map(r => ({ ...r, components: r.components.map(c => ({ ...c, disabled: true })) }));
-                                await interaction.update({ embeds: [updatedEmbed], components: disabledRow });
+                                await interaction.update({ embeds: [updatedEmbed], components: disabledComponents(orig) });
                             } catch (err) {
                                 // fallback to ephemeral reply
-                                await interaction.reply({ content: updated ? '✅ Pattern approved' : '⚠️ ไม่สามารถยืนยัน pattern ได้', flags: MessageFlags.Ephemeral });
+                                await safeEphemeral(interaction, updated ? '✅ Pattern approved' : '⚠️ ไม่สามารถยืนยัน pattern ได้');
                             }
                         } else if (action === 'mod_reject') {
                             const result = await client.moderationService.rejectLearnedPattern(pid, interaction.user.id);
                             try {
                                 const orig = interaction.message;
                                 const embed = orig.embeds?.[0];
-                                const updatedEmbed = embed ? { ...embed.data } : { title: 'Pattern rejected' };
+                                const updatedEmbed = embed ? baseEmbed(orig) : { title: 'Pattern rejected' };
                                 const actor = `${interaction.user.tag}`;
                                 const now = new Date().toISOString();
                                 updatedEmbed.footer = { text: `Rejected by ${actor} • ${now}` };
-                                const disabledRow = orig.components?.map(r => ({ ...r, components: r.components.map(c => ({ ...c, disabled: true })) }));
-                                await interaction.update({ embeds: [updatedEmbed], components: disabledRow });
+                                await interaction.update({ embeds: [updatedEmbed], components: disabledComponents(orig) });
                             } catch (err) {
-                                await interaction.reply({ content: result ? '🗑️ Pattern rejected and removed' : '⚠️ ไม่สามารถลบ pattern ได้', flags: MessageFlags.Ephemeral });
+                                await safeEphemeral(interaction, result ? '🗑️ Pattern rejected and removed' : '⚠️ ไม่สามารถลบ pattern ได้');
                             }
                         }
                     return;
@@ -180,10 +196,17 @@ export default {
             } catch (err) {
                 console.error('Button interaction error:', err);
                 report('error', 'ButtonInteraction', err);
+                await safeEphemeral(interaction, '❌ เกิดข้อผิดพลาดในการดำเนินการ');
             }
+            return;
         }
 
         if (!interaction.isChatInputCommand()) return;
+
+        // ทุกคำสั่งใช้ interaction.guild — ถ้าเรียกใน DM จะ crash จึงตัดทิ้งตั้งแต่ต้น
+        if (!interaction.inGuild()) {
+            return safeEphemeral(interaction, '❌ คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น');
+        }
 
         const command = client.commands.get(interaction.commandName);
 
@@ -230,16 +253,7 @@ export default {
                 'Guild': interaction.guild?.name ?? '-',
             });
 
-            const errorMessage = {
-                content: '❌ เกิดข้อผิดพลาดในการทำงานคำสั่งนี้',
-                flags: MessageFlags.Ephemeral,
-            };
-
-            if (interaction.replied || interaction.deferred) {
-                await interaction.followUp(errorMessage);
-            } else {
-                await interaction.reply(errorMessage);
-            }
+            await safeEphemeral(interaction, '❌ เกิดข้อผิดพลาดในการทำงานคำสั่งนี้');
         }
     },
 };

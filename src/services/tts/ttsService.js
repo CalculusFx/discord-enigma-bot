@@ -20,6 +20,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const tempDir = join(__dirname, '../../../temp');
+const ITEM_WATCHDOG_MS = 120000;
+const GENERATE_TIMEOUT_MS = 25000;
 if (!existsSync(tempDir)) {
   mkdirSync(tempDir, { recursive: true });
 }
@@ -64,6 +66,8 @@ export class TTSService {
     }
 
     this.stats = { cacheHits: 0, cacheMisses: 0, lastOpenAIResponse: null };
+    // ข้อมูลสำหรับ /selfcheck
+    this.diag = { lastSuccessAt: null, lastError: null, lastErrorAt: null, spoken: 0 };
     this.chimeJoinPath = null;
     this.chimeLeavePath = null;
     this._initChimes();
@@ -251,15 +255,21 @@ export class TTSService {
             if (!ch) continue;
             found = true;
             try {
-              if (item?.type === 'sfx') {
-                await this._playSFXOnce(ch, item.path);
-              } else {
-                await this._playTTSOnce(ch, item?.text ?? item);
-              }
+              const work = item?.type === 'sfx'
+                ? this._playSFXOnce(ch, item.path)
+                : this._playTTSOnce(ch, item?.text ?? item);
+              // watchdog: ถ้ารายการไหนค้างเกิน 2 นาที ให้ข้ามไป ไม่งั้นคิวทั้งบอท (ทุก guild) จะหยุดตลอด
+              let wd;
+              await Promise.race([
+                work,
+                new Promise((_, rej) => { wd = setTimeout(() => rej(new Error('TTS item watchdog timeout')), ITEM_WATCHDOG_MS); }),
+              ]).finally(() => clearTimeout(wd));
               item?.onDone?.();
             } catch (err) {
               if (err?.message !== 'TTS_SKIP') {
                 console.error('[TTS] Error playing item:', err?.message || err);
+                this.diag.lastError = err?.message || String(err);
+                this.diag.lastErrorAt = Date.now();
               }
               item?.onError?.(err);
             }
@@ -316,11 +326,50 @@ export class TTSService {
     }
   }
 
+  // ติดตั้ง listener ให้ connection: กัน error หลุดเป็น uncaughtException และกู้คืนเมื่อหลุด (Disconnected)
+  _attachConnectionHandlers(connection) {
+    if (!connection || connection.__ttsHandlersAttached) return;
+    connection.__ttsHandlersAttached = true;
+    connection.on('error', (err) => {
+      console.error('[TTS] voice connection error:', err?.message || err);
+      this.diag.lastError = `voice connection: ${err?.message || err}`;
+    });
+    connection.on('stateChange', async (oldState, newState) => {
+      if (newState.status !== VoiceConnectionStatus.Disconnected) return;
+      // Disconnected อาจเป็นแค่การย้าย voice server ชั่วคราว — รอ 5 วิให้ discord-voip ต่อใหม่เอง
+      // ถ้าไม่กลับมา ให้ destroy ทิ้ง (ไม่งั้นจะค้างสถานะ Disconnected และประกาศครั้งต่อไปจะเงียบ)
+      try {
+        await Promise.race([
+          entersState(connection, VoiceConnectionStatus.Signalling, 5000),
+          entersState(connection, VoiceConnectionStatus.Connecting, 5000),
+        ]);
+      } catch {
+        console.warn('[TTS] connection stayed Disconnected — destroying so next announce rejoins cleanly');
+        try { connection.destroy(); } catch {}
+        for (const [cid, c] of this.connections) if (c === connection) this.connections.delete(cid);
+      }
+    });
+  }
+
+  // รอให้ connection พร้อมจริง (Ready) — ถ้าไม่พร้อมในเวลาที่กำหนด destroy ทิ้งแล้วคืน false
+  async _waitReady(connection, timeoutMs) {
+    if (connection.state.status === VoiceConnectionStatus.Ready) return true;
+    try {
+      await entersState(connection, VoiceConnectionStatus.Ready, timeoutMs);
+      return true;
+    } catch {
+      console.warn(`[TTS] connection stuck in "${connection.state.status}" — destroying`);
+      try { connection.destroy(); } catch {}
+      for (const [cid, c] of this.connections) if (c === connection) this.connections.delete(cid);
+      return false;
+    }
+  }
+
   // Ensure voice connection is ready — reuse existing if still alive
   async _ensureConnection(channel) {
     const channelId = channel.id;
     const guildId = channel.guild.id;
-    const joinTimeout = Number(config.tts.joinTimeoutMs) || 10000;
+    const joinTimeout = Number(config.tts.joinTimeoutMs) || 15000;
     const maxRetries = Number(config.tts.joinRetries) || 3;
 
     const BAD_STATES = [VoiceConnectionStatus.Destroyed, VoiceConnectionStatus.Disconnected];
@@ -330,54 +379,47 @@ export class TTSService {
       // joinConfig อาจเป็น undefined ใน discord-voip บางเวอร์ชัน ใช้ optional chaining ปลอดภัย
       const connChannelId = globalConn.joinConfig?.channelId ?? null;
 
-      if (connChannelId === channelId) {
-        // อยู่ห้องเดียวกัน — ยืมได้เลย
-        this.connections.set(channelId, globalConn);
-        return globalConn;
-      }
-
-      if (connChannelId !== null) {
+      if (connChannelId !== null && connChannelId !== channelId) {
         // รู้ว่าอยู่คนละห้อง — เช็คว่าเพลงกำลังเล่นอยู่ไหม
         const musicQueue = channel.guild.client?.player?.nodes?.cache?.get(guildId);
         if (musicQueue?.isPlaying()) {
           console.log(`[TTS] ข้ามการประกาศ: บอทอยู่ห้อง ${connChannelId} และกำลังเล่นเพลงอยู่`);
           throw new Error('TTS_SKIP');
         }
-        // ไม่มีเพลง — ย้ายห้อง: ไม่ destroy เอง ให้ joinVoiceChannel จัดการ (ป้องกัน race condition)
+        // ไม่มีเพลง — ย้ายห้อง: ให้ joinVoiceChannel ด้านล่างจัดการ (rejoin connection เดิม)
         console.log(`[TTS] ย้ายจากห้อง ${connChannelId} ไปห้อง ${channelId}`);
         this.connections.delete(connChannelId);
       } else {
-        // ไม่รู้ connChannelId (discord-voip ไม่มี joinConfig) — ยืม connection เดิมไว้ก่อน
-        this.connections.set(channelId, globalConn);
-        return globalConn;
+        // ห้องเดียวกัน (หรือไม่รู้ห้อง) — ยืมได้ แต่ต้องเช็คว่า Ready จริง
+        // (เดิมยืมทันทีโดยไม่เช็ค ถ้า connection ค้างที่ Signalling/Connecting เสียงจะเงียบทุกครั้งจนกว่าจะรีสตาร์ท)
+        this._attachConnectionHandlers(globalConn);
+        if (await this._waitReady(globalConn, 5000)) {
+          this.connections.set(channelId, globalConn);
+          return globalConn;
+        }
       }
     }
 
-    let connection = this.connections.get(channelId);
     let lastErr = null;
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      if (!connection || BAD_STATES.includes(connection.state.status)) {
-        try {
-          connection = joinVoiceChannel({
-            channelId: channel.id,
-            guildId,
-            adapterCreator: channel.guild.voiceAdapterCreator,
-            selfDeaf: true,
-            selfMute: false,
-          });
-          // ป้องกัน uncaughtException: ws handshake ล้มเหลว (เช่น Cloudflare 522)
-          // จะ emit 'error' บน connection — ถ้าไม่มี listener จะทำให้ process throw
-          connection.on('error', (err) => {
-            console.error('[TTS] voice connection error:', err?.message || err);
-          });
-          this.connections.set(channelId, connection);
-        } catch (err) {
-          lastErr = err;
-          console.error('[TTS] joinVoiceChannel failed attempt', attempt, err?.message);
-          await new Promise(r => setTimeout(r, Math.max(1, 400 * attempt)));
-          continue;
-        }
+      let connection;
+      try {
+        connection = joinVoiceChannel({
+          channelId: channel.id,
+          guildId,
+          adapterCreator: channel.guild.voiceAdapterCreator,
+          selfDeaf: true,
+          selfMute: false,
+        });
+        // ป้องกัน uncaughtException: ws handshake ล้มเหลว (เช่น Cloudflare 522)
+        this._attachConnectionHandlers(connection);
+        this.connections.set(channelId, connection);
+      } catch (err) {
+        lastErr = err;
+        console.error('[TTS] joinVoiceChannel failed attempt', attempt, err?.message);
+        await new Promise(r => setTimeout(r, Math.max(1, 500 * attempt)));
+        continue;
       }
 
       try {
@@ -385,11 +427,10 @@ export class TTSService {
         return connection;
       } catch (err) {
         lastErr = err;
-        console.error('[TTS] entersState failed attempt', attempt, err?.message);
+        console.error(`[TTS] entersState failed attempt ${attempt} (state=${connection.state.status}):`, err?.message);
         try { connection.destroy(); } catch {}
         this.connections.delete(channelId);
-        connection = null;
-        await new Promise(r => setTimeout(r, Math.max(1, 400 * attempt)));
+        await new Promise(r => setTimeout(r, Math.max(1, 500 * attempt)));
       }
     }
 
@@ -422,6 +463,7 @@ export class TTSService {
 
   // Internal: play a single TTS text (used by the queue processor)
   async _playTTSOnce(channel, text) {
+    let filepath = null;
     try {
       const guildId = channel.guild.id;
       const channelId = channel.id;
@@ -440,28 +482,33 @@ export class TTSService {
       }
 
       const musicQueue = channel.guild.client.player?.nodes?.cache?.get(guildId);
-      const wasPlaying = musicQueue?.isPlaying();
 
       // ตรวจก่อนว่าจะ borrow connection เดิมหรือเปล่า (เพื่อตัดสินใจตอน cleanup)
       const BAD_CONN_STATES = [VoiceConnectionStatus.Destroyed, VoiceConnectionStatus.Disconnected];
       const existingConn = getVoiceConnection(guildId);
       const borrowed = !!(existingConn && !BAD_CONN_STATES.includes(existingConn.state.status));
 
-      if (wasPlaying) {
-        musicQueue.node.pause();
-        console.log('[TTS] Paused music for announcement');
-      }
-
-      const filename = `tts_${Date.now()}.mp3`;
-      const filepath = join(tempDir, filename);
+      filepath = join(tempDir, `tts_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.mp3`);
 
       console.log('[TTS] Generating audio + connecting VC in parallel...');
 
       // Generate audio AND connect to VC in parallel — cuts latency significantly
-      const [connection] = await Promise.all([
+      // ใช้ allSettled เพื่อรอให้ทั้งสองงานจบก่อน (ไม่งั้นถ้าฝั่งหนึ่ง fail อีกฝั่งจะเขียนไฟล์ทิ้งไว้ใน temp)
+      const [connRes, genRes] = await Promise.allSettled([
         this._ensureConnection(channel),
-        this.generateTTS(text, filepath),
+        this._withTimeout(this.generateTTS(text, filepath), GENERATE_TIMEOUT_MS, 'TTS generation timeout'),
       ]);
+      if (connRes.status === 'rejected') throw connRes.reason;
+      if (genRes.status === 'rejected') throw genRes.reason;
+      const connection = connRes.value;
+
+      // หยุดเพลงชั่วคราว "หลัง" จากที่เสียงและการเชื่อมต่อพร้อมแล้วเท่านั้น
+      // (เดิม pause ก่อน แล้วถ้าเชื่อมต่อไม่สำเร็จ/ถูกข้าม เพลงจะค้าง pause ไปตลอด)
+      const wasPlaying = !!musicQueue?.isPlaying();
+      if (wasPlaying) {
+        musicQueue.node.pause();
+        console.log('[TTS] Paused music for announcement');
+      }
 
       // Cancel any pending auto-disconnect since we're about to speak
       if (this._disconnectTimers) clearTimeout(this._disconnectTimers.get(channelId));
@@ -483,6 +530,8 @@ export class TTSService {
           if (timeoutHandle) clearTimeout(timeoutHandle);
           player.removeAllListeners();
           console.log('[TTS] Player done, reason:', reason);
+          if (reason === AudioPlayerStatus.Idle) { this.diag.lastSuccessAt = Date.now(); this.diag.spoken++; }
+          else { this.diag.lastError = `player ended: ${reason}`; this.diag.lastErrorAt = Date.now(); }
           try { if (existsSync(filepath)) unlinkSync(filepath); } catch {}
           if (wasPlaying && musicQueue) {
             try {
@@ -534,8 +583,35 @@ export class TTSService {
       });
 
     } catch (error) {
-      console.error('TTS _playTTSOnce error:', error);
+      if (error?.message !== 'TTS_SKIP') {
+        console.error('TTS _playTTSOnce error:', error?.message || error);
+        this.diag.lastError = error?.message || String(error);
+        this.diag.lastErrorAt = Date.now();
+      }
+      try { if (filepath && existsSync(filepath)) unlinkSync(filepath); } catch {}
     }
+  }
+
+  _withTimeout(promise, ms, message) {
+    let t;
+    return Promise.race([
+      promise,
+      new Promise((_, rej) => { t = setTimeout(() => rej(new Error(message)), ms); }),
+    ]).finally(() => clearTimeout(t));
+  }
+
+  // สรุปสถานะสำหรับคำสั่ง /selfcheck
+  getDiagnostics() {
+    const queued = [...this.queues.values()].reduce((n, q) => n + q.length, 0);
+    const connections = [...this.connections.entries()].map(([channelId, c]) => ({
+      channelId, status: c?.state?.status ?? 'unknown',
+    }));
+    return { processing: this.isProcessingQueues, queued, connections, provider: config.tts.provider, ...this.diag };
+  }
+
+  _cacheFileFor(text) {
+    const hash = crypto.createHash('sha256').update(text + '|' + this.language).digest('hex');
+    return join(config.tts.cache.dir, `${hash}.mp3`);
   }
 
   async generateTTS(text, filepath) {
@@ -590,53 +666,43 @@ export class TTSService {
         await this.generateGoogleTTS(text, filepath);
       } else {
         // Race OpenAI กับ gTTS — ใช้อันที่เสร็จก่อน เพื่อไม่ให้ delay นาน
-        this.openai = new OpenAI({ apiKey: runtimeKey, timeout: 5000, maxRetries: 0 });
+        // แต่ละฝั่งเขียนไฟล์ของตัวเอง แล้วค่อย copy ผู้ชนะไปที่ filepath
+        // (เดิมทั้งสองฝั่งเขียน filepath เดียวกัน ทำให้ไฟล์ถูกเขียนทับระหว่างเล่น และไฟล์ temp ค้าง)
+        const openai = new OpenAI({ apiKey: runtimeKey, timeout: 5000, maxRetries: 0 });
         if (config.tts.debug) console.log('[TTS] Using OpenAI key (masked):', (runtimeKey || '').slice(0, 8) + '...');
 
-        const gttsFilepath = filepath + '.gtts.mp3';
-        let winner = null;
+        const openaiFile = filepath + '.openai.mp3';
+        const gttsFile = filepath + '.gtts.mp3';
+
+        const openaiPromise = this.generateOpenAITTS(text, openaiFile, openai).then(() => 'openai');
+        const gttsPromise = this.generateGoogleTTS(text, gttsFile).then(() => 'gtts');
+        let cacheSave = Promise.resolve();
 
         try {
-          const openaiPromise = this.generateOpenAITTS(text, filepath)
-            .then(() => { if (!winner) { winner = 'openai'; } })
-            .catch(err => { console.warn('[TTS] OpenAI failed in race:', err?.message); });
+          const winner = await Promise.any([openaiPromise, gttsPromise]);
+          await fsPromises.copyFile(winner === 'openai' ? openaiFile : gttsFile, filepath);
+          console.log(`[TTS] ${winner} เสร็จก่อน ใช้ได้เลย`);
 
-          const gttsPromise = this.generateGoogleTTS(text, gttsFilepath)
-            .then(() => { if (!winner) { winner = 'gtts'; } })
-            .catch(err => { console.warn('[TTS] gTTS failed in race:', err?.message); });
-
-          // รอจนกว่าอย่างน้อยหนึ่งอันเสร็จ
-          await Promise.race([
-            openaiPromise.then(() => winner === 'openai' || null),
-            gttsPromise.then(() => winner === 'gtts' || null),
-          ]);
-
-          if (winner === 'gtts') {
-            // gTTS เสร็จก่อน — ใช้เลย แล้วปล่อย OpenAI วิ่งต่อใน background เพื่อ warm cache
-            await fsPromises.copyFile(gttsFilepath, filepath);
-            console.log('[TTS] gTTS เสร็จก่อน ใช้ได้เลย');
-            openaiPromise.then(async () => {
-              // OpenAI เสร็จ — save ลง cache เพื่อครั้งหน้า
-              if (winner === 'gtts' && config.tts.cache?.enabled && existsSync(filepath)) {
-                const hash = crypto.createHash('sha256').update(text + '|' + this.language).digest('hex');
-                const cacheFile = join(config.tts.cache.dir, `${hash}.mp3`);
-                await fsPromises.copyFile(filepath, cacheFile).catch(() => null);
-                console.log('[TTS] OpenAI cache saved for next time');
-              }
-            }).catch(() => null);
-          } else if (winner === 'openai') {
-            console.log('[TTS] OpenAI เสร็จก่อน ใช้ได้เลย');
-          } else {
-            throw new Error('ทั้ง OpenAI และ gTTS ล้มเหลว');
+          // ถ้า gTTS ชนะ ให้รอ OpenAI ใน background เพื่อเก็บเสียงคุณภาพดีกว่าไว้ใน cache ครั้งหน้า
+          if (winner === 'gtts' && config.tts.cache?.enabled) {
+            cacheSave = openaiPromise
+              .then(() => fsPromises.copyFile(openaiFile, this._cacheFileFor(text)))
+              .then(() => console.log('[TTS] OpenAI cache saved for next time'))
+              .catch(() => null);
           }
         } catch (err) {
-          console.error('[TTS] Race ล้มเหลว:', err?.message);
-          // last resort: ลองใช้ gTTS เดี่ยวๆ
+          console.error('[TTS] ทั้ง OpenAI และ gTTS ล้มเหลว:', err?.errors?.map(e => e?.message).join(' | ') || err?.message);
+          // last resort: ลองใช้ gTTS เดี่ยวๆ อีกครั้ง
           await this.generateGoogleTTS(text, filepath);
         } finally {
-          this.openai = null;
-          fsPromises.unlink(gttsFilepath).catch(() => null);
+          // ลบไฟล์ชั่วคราวของทั้งสองฝั่งหลังจากที่แต่ละฝั่งทำงานเสร็จจริงๆ
+          Promise.allSettled([openaiPromise, gttsPromise]).then(() => cacheSave).then(() => {
+            fsPromises.unlink(openaiFile).catch(() => null);
+            fsPromises.unlink(gttsFile).catch(() => null);
+          });
         }
+        // OpenAI ชนะ = ไฟล์ใน filepath คือเสียง OpenAI แล้ว → เขียน cache ด้านล่างตามปกติ
+        // gTTS ชนะ = cache จะถูกเขียนทับด้วยเสียง OpenAI ภายหลัง (ถ้าสำเร็จ)
       }
     } else {
       await this.generateGoogleTTS(text, filepath);
@@ -656,8 +722,8 @@ export class TTSService {
     }
   }
 
-  async generateOpenAITTS(text, filepath) {
-    if (!this.openai) throw new Error('OpenAI client not configured');
+  async generateOpenAITTS(text, filepath, client = this.openai) {
+    if (!client) throw new Error('OpenAI client not configured');
     const voice = this.voice || 'coral';
     const model = this.model || 'gpt-4o-mini-tts';
 
@@ -667,7 +733,7 @@ export class TTSService {
       const payload = { model, voice, input: prepared };
       if (this._ttsInstructions) payload.instructions = this._ttsInstructions;
 
-      const mp3 = await this.openai.audio.speech.create(payload);
+      const mp3 = await client.audio.speech.create(payload);
 
       let arrayBuffer = null;
       try {
@@ -711,9 +777,8 @@ export class TTSService {
 
     const fetch = (await import('node-fetch')).default;
     const apiKey =
-      this.openai?.apiKey ||
-      this.openai?.configuration?.apiKey ||
-      process.env.OPENAI_API_KEY;
+      client?.apiKey ||
+      this._getRuntimeOpenAIKey();
     if (!apiKey) throw new Error('OpenAI API key not found for TTS');
 
     const url = 'https://api.openai.com/v1/audio/speech';
@@ -753,13 +818,34 @@ export class TTSService {
   async generateGoogleTTS(text, filepath) {
     const gTTS = (await import('gtts')).default;
     return new Promise((resolve, reject) => {
-      const gtts = new gTTS(text, this.language);
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) {
+          try { writeStream.destroy(); } catch {}
+          fsPromises.unlink(filepath).catch(() => null);
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+      const timer = setTimeout(() => done(new Error('gTTS timeout')), 15000);
+
       const writeStream = createWriteStream(filepath);
+      writeStream.on('finish', () => done());
+      writeStream.on('error', done);
 
-      gtts.stream().pipe(writeStream);
-
-      writeStream.on('finish', resolve);
-      writeStream.on('error', reject);
+      try {
+        const gtts = new gTTS(text, this.language);
+        const source = gtts.stream();
+        // ต้องมี error listener บน source stream เสมอ ไม่งั้น network error จะกลายเป็น uncaughtException
+        source.on('error', done);
+        source.pipe(writeStream);
+      } catch (err) {
+        done(err);
+      }
     });
   }
 

@@ -1,11 +1,12 @@
+import { DATA_DIR } from '../database.js';
 import OpenAI from 'openai';
 import config from '../../config.js';
-import { readFileSync, writeFileSync, existsSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, renameSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const STATE_FILE = join(__dirname, '../../../data/chat-state.json');
+const STATE_FILE = join(DATA_DIR, 'chat-state.json');
 
 function loadState() {
     try {
@@ -21,10 +22,15 @@ function loadState() {
 }
 
 function saveState() {
-    writeFileSync(STATE_FILE, JSON.stringify({
-        globalEnabled: chatState.globalEnabled,
-        disabledRoles: [...chatState.disabledRoles],
-    }, null, 2));
+    try {
+        writeFileSync(`${STATE_FILE}.tmp`, JSON.stringify({
+            globalEnabled: chatState.globalEnabled,
+            disabledRoles: [...chatState.disabledRoles],
+        }, null, 2));
+        renameSync(`${STATE_FILE}.tmp`, STATE_FILE);
+    } catch (err) {
+        console.error('[Chat] Failed to save chat state:', err?.message || err);
+    }
 }
 
 export function setChatGlobal(enabled) {
@@ -42,7 +48,13 @@ export function setChatRole(roleName, enabled) {
     saveState();
 }
 
-const openai = new OpenAI({ apiKey: config.openai?.apiKey });
+// สร้าง client แบบ lazy — new OpenAI() จะ throw ทันทีถ้าไม่มี API key ซึ่งจะทำให้บอทสตาร์ทไม่ขึ้นทั้งตัว
+let openai = null;
+function getOpenAI() {
+    if (!config.openai?.apiKey) return null;
+    if (!openai) openai = new OpenAI({ apiKey: config.openai.apiKey, timeout: 20000, maxRetries: 1 });
+    return openai;
+}
 
 const PROMPT_NORMAL = `คุณชื่อ Enigma อยู่ใน Discord server แก๊งเพื่อน
 
@@ -93,7 +105,8 @@ export function isChatAllowed(member) {
 }
 
 export async function getReply(channelId, username, userMessage, isCEO = false) {
-    if (!config.openai?.apiKey) return null;
+    const client = getOpenAI();
+    if (!client) return null;
 
     if (!memory.has(channelId)) memory.set(channelId, []);
     const history = memory.get(channelId);
@@ -103,14 +116,15 @@ export async function getReply(channelId, username, userMessage, isCEO = false) 
 
     const systemPrompt = isCEO ? PROMPT_CEO : PROMPT_NORMAL;
 
-    const completion = await openai.chat.completions.create({
+    const completion = await client.chat.completions.create({
         model: 'gpt-4o-mini',
         messages: [{ role: 'system', content: systemPrompt }, ...history],
         max_tokens: 400,
         temperature: 0.92,
     });
 
-    const reply = completion.choices[0]?.message?.content?.trim() || '...';
+    // Discord จำกัดข้อความไว้ 2000 ตัวอักษร
+    const reply = (completion.choices[0]?.message?.content?.trim() || '...').slice(0, 2000);
     history.push({ role: 'assistant', content: reply });
     return reply;
 }
