@@ -5,8 +5,8 @@
   "main": "src/index.js",
   "type": "module",
   "scripts": {
-    "start": "YOUTUBE_DL_DIR=/opt/homebrew/bin node src/index.js",
-    "dev": "YOUTUBE_DL_DIR=/opt/homebrew/bin node --watch src/index.js",
+    "start": "YOUTUBE_DL_DIR=/opt/homebrew/bin node --max-http-header-size=65536 src/index.js",
+    "dev": "YOUTUBE_DL_DIR=/opt/homebrew/bin node --max-http-header-size=65536 --watch src/index.js",
     "deploy": "node src/deploy-commands.js"
   },
   "keywords": [
