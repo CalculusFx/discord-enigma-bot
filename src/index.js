@@ -83,10 +83,32 @@ const player = new Player(client, {
     },
 });
 
-// Load extractors - v7 uses loadMulti
-await player.extractors.register(YoutubeiExtractor, {
-    useYoutubeDL: true,
+// ถ้าไม่มี listener 'error' discord-player จะ console.error ทั้ง object (dump ยาวหลายร้อยบรรทัดใน log)
+// และไม่เห็น error จริง — จึงสรุปเป็นบรรทัดเดียวแทน
+player.extractors.on('error', (_ctx, extractor, err) => {
+    const name = extractor?.constructor?.identifier || extractor?.identifier || 'unknown';
+    console.error(`[Extractor] ${name} failed:`, err?.message || err);
+    report('warn', `Extractor:${name}`, err instanceof Error ? err : String(err)).catch(() => {});
 });
+
+// YouTube extractor ต้องเชื่อมต่อ YouTube ตอนเริ่ม ซึ่งบางครั้งล้มเหลว (YouTube บล็อก IP ของ datacenter ชั่วคราว)
+// จึงลองใหม่เป็นระยะแทนที่จะไม่มี YouTube ไปตลอดจนกว่าจะรีสตาร์ท
+async function registerYoutube(attempt = 1) {
+    const ext = await player.extractors.register(YoutubeiExtractor, { useYoutubeDL: true }).catch(() => null);
+    if (ext) {
+        console.log(`✅ YouTube extractor ready${attempt > 1 ? ` (attempt ${attempt})` : ''}`);
+        return;
+    }
+    if (attempt >= 5) {
+        console.error('[Extractor] YouTube extractor unavailable after 5 attempts — /play will use fallback sources');
+        return;
+    }
+    const delay = Math.min(30000 * 2 ** (attempt - 1), 300000);
+    console.warn(`[Extractor] retrying YouTube extractor in ${delay / 1000}s`);
+    setTimeout(() => registerYoutube(attempt + 1), delay).unref?.();
+}
+
+await registerYoutube();
 await player.extractors.loadMulti(DefaultExtractors);
 
 client.player = player;

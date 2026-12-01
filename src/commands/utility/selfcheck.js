@@ -10,6 +10,7 @@ import {
     getCustomBannedWords, getModerationLogs,
 } from '../../services/database.js';
 import { checkBannedWords, getBuiltinWordCount } from '../../services/moderation/wordFilter.js';
+import { YoutubeiExtractor } from 'discord-player-youtubei';
 
 const require = createRequire(import.meta.url);
 const LOG_CHANNEL_NAME = 'ห้องประชุมซากุระ🌸';
@@ -208,6 +209,10 @@ export default {
                 `${mark(ffmpeg.ok ? 0 : 1)} ffmpeg: ${ffmpeg.info}`,
                 `${mark(extractors > 0 ? 0 : 2)} discord-player extractors: ${extractors ?? 'ไม่ทราบ'}`,
             ];
+            const hasYoutube = client.player?.extractors?.store?.some?.(e => e instanceof YoutubeiExtractor);
+            lines.push(hasYoutube
+                ? `${mark(0)} YouTube extractor พร้อม`
+                : `${mark(1)} YouTube extractor ไม่ทำงาน (ดู log "[Extractor]") — ลิงก์ YouTube จะใช้ yt-dlp สำรอง`);
             sections.push({ name: '🎵 เพลง', value: lines.join('\n') });
         }
 
