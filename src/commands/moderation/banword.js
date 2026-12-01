@@ -4,7 +4,7 @@ import { checkAdminPassword } from '../../utils/adminAuth.js';
 import { addCustomBannedWord, removeCustomBannedWord, getCustomBannedWords, addAdminLog } from '../../services/database.js';
 import { checkBannedWords } from '../../services/moderation/wordFilter.js';
 
-const TYPE_LABEL = { profanity: 'คำหยาบ', hate: 'เหยียดเพศ/สีผิว/เชื้อชาติ', gambling: 'การพนัน', scam: 'หลอกลวง', illegal: 'ผิดกฎหมาย' };
+const TYPE_LABEL = { profanity: 'คำหยาบ', hate: 'เหยียดเพศ/สีผิว/เชื้อชาติ', ageism: 'เหยียดอายุ', gambling: 'การพนัน', scam: 'หลอกลวง', illegal: 'ผิดกฎหมาย' };
 
 export default {
     data: new SlashCommandBuilder()

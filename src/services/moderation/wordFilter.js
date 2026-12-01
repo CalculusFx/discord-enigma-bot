@@ -72,6 +72,18 @@ const BUILTIN_WORDS = [
         'หน้าตัวเมีย', 'ไอ้ตัวเมีย', 'อีตัว', 'ผู้หญิงโง่', 'ผู้หญิงชั้นต่ำ', 'ผู้หญิงมีไว้']
         .map(w => ({ word: w, type: 'hate' })),
 
+    // ── เหยียดอายุ (ไทย) ──
+    // ไม่แบน "แก่" เดี่ยวๆ เพราะเป็นส่วนของคำปกติจำนวนมาก (ให้แก่, แก่น, แก่กว่า, มอบแก่)
+    ...['ไอ้แก่', 'อีแก่', 'ตาแก่', 'ยายแก่', 'ลุงแก่', 'ป้าแก่', 'ไอ้เฒ่า', 'อีเฒ่า', 'ตาเฒ่า', 'ยายเฒ่า',
+        'อายุเยอะ', 'แก่หนังเหนียว', 'แก่ไม่รู้จักตาย', 'แก่ไม่ยอมตาย', 'แก่ไม่ตายสักที', 'แก่หงำเหงือก',
+        'แก่กะโหลกกะลา', 'แก่เกินแกง', 'แก่จนเหี่ยว', 'หนังเหี่ยว', 'คนแก่ขี้บ่น', 'แก่แล้วโง่', 'แก่ตัณหากลับ']
+        .map(w => ({ word: w, type: 'ageism', strictTone: true })),
+    // ── เหยียดอายุ (อังกฤษ) ──
+    { word: 'boomer', type: 'ageism', boundary: 'both' },   // ไม่จับ boomerang
+    { word: 'old fart', type: 'ageism', boundary: 'both' },
+    { word: 'old hag', type: 'ageism', boundary: 'both' },
+    { word: 'geezer', type: 'ageism', boundary: 'left' },
+
     // ── เหยียดสีผิว / เชื้อชาติ / เพศ (อังกฤษ) ──
     { word: 'nigger', type: 'hate', boundary: 'left' },
     { word: 'nigga', type: 'hate', boundary: 'left' },
@@ -96,6 +108,7 @@ function thaiText(content) {
         .normalize('NFC')
         .replace(INVISIBLE, '')
         .replace(/ํา/g, 'ำ')   // ํ + า → ำ
+        .replace(/เ[\s.]*เ/g, 'แ')            // เเ (สระเอสองตัว) → แ ซึ่งคนชอบพิมพ์แทน/ใช้เลี่ยง
         .toLowerCase();
 }
 
@@ -109,14 +122,16 @@ function latinText(content) {
 }
 
 // ─── compile ────────────────────────────────────────────────────────────────
-function compileThai(word, notFollowedBy) {
-    const chars = Array.from(word.normalize('NFC'));
+function compileThai(word, notFollowedBy, strictTone = false) {
+    const chars = Array.from(word.normalize('NFC').replace(/เเ/g, 'แ'));
     const startsWithPrefix = word.startsWith('ไอ้');
     const parts = chars.map((ch, i) => {
         if (/[่-๋]/.test(ch)) {
             // วรรณยุกต์ของคำ: ยอมให้เปลี่ยนเป็นวรรณยุกต์อื่นได้ แต่ห้ามหาย (กัน "เชี่ย" ไปจับ "เชียงใหม่")
             // ยกเว้น "ไอ้" ที่คนมักพิมพ์ "ไอ" เฉยๆ
-            return (startsWithPrefix && i === 2) ? `[${TONES}]?` : `[${TONES}]`;
+            if (startsWithPrefix && i === 2) return `[${TONES}]?`;
+            // strictTone: ต้องเป็นวรรณยุกต์ตัวเดิม (กัน "ตาแก่" ไปจับ "ตาแก้ว")
+            return strictTone ? esc(ch) : `[${TONES}]`;
         }
         const cls = THAI_EQUIV[ch] ? `[${THAI_EQUIV[ch]}]` : esc(ch);
         return THAI_CONSONANT.test(ch) ? `${cls}+` : cls;   // พยัญชนะลากซ้ำได้ (เลววว)
@@ -147,7 +162,7 @@ function compileEntry(entry) {
     if (!word) return null;
     try {
         const isThai = /[฀-๿]/.test(word);
-        const rx = isThai ? compileThai(word, entry.notFollowedBy) : compileLatin(word, entry.boundary || 'left', entry.notFollowedBy);
+        const rx = isThai ? compileThai(word, entry.notFollowedBy, entry.strictTone) : compileLatin(word, entry.boundary || 'left', entry.notFollowedBy);
         if (!rx) return null;
         return { ...entry, word, isThai, ...rx };
     } catch (err) {
@@ -173,6 +188,7 @@ function customCompiled() {
 const REASONS = {
     profanity: 'คำหยาบคายไม่อนุญาต',
     hate: 'เนื้อหาเหยียดเพศ/เชื้อชาติ/สีผิวไม่อนุญาต',
+    ageism: 'คำเหยียดอายุไม่อนุญาต',
     gambling: 'เนื้อหาเกี่ยวกับการพนันไม่อนุญาต',
     scam: 'ข้อความดูเหมือนจะเป็นการหลอกลวง',
     illegal: 'เนื้อหาเกี่ยวกับสิ่งผิดกฎหมายไม่อนุญาต',
